@@ -6119,106 +6119,411 @@ PYEOF
             box_row "  ${DIM}Следующий шаг: node-mgr auto-deploy (или node-mgr install -> [1])${NC}"
         fi
     fi
-    box_row "  ${DIM}Глубокие бенчмарки и тесты: node-mgr bench (YABS, IP.Check.Place, iPerf3 РФ, Sysbench)${NC}"
+    box_row "  ${DIM}Полный аудит (saveksme/multitest) + авто-вердикт: node-mgr multitest${NC}"
     box_bottom
     echo
 }
 
 # ═══════════════════════════════════════════════════════════════════
-#  ВНЕШНИЕ ТЕСТЫ И БЕНЧМАРКИ VPS (ipregion / YABS / Check.Place / etc.)
+#  ЕДИНЫЙ МУЛЬТИТЕСТ VPS (saveksme/multitest) + АВТО-ВЕРДИКТ
 # ═══════════════════════════════════════════════════════════════════
-_require_cmd() {
-    local bin="$1"
-    if ! command -v "$bin" >/dev/null 2>&1; then
-        log_error "Не найдена утилита '$bin'. Установите: apt-get install -y $bin"
+MULTITEST_BIN="/usr/local/bin/multitest"
+MULTITEST_URL="https://raw.githubusercontent.com/saveksme/multitest/master/multitest.sh"
+
+_ensure_multitest() {
+    local force="${1:-}"
+    if ! command -v curl >/dev/null 2>&1; then
+        log_error "Не найдена утилита 'curl'. Установите: apt-get install -y curl"
         return 1
+    fi
+    if [ "$force" = "force" ] || [ ! -x "$MULTITEST_BIN" ]; then
+        log_info "Загрузка saveksme/multitest в ${MULTITEST_BIN}..."
+        local tmp_mt
+        tmp_mt=$(mktemp)
+        if ! curl -fsSL --max-time 25 "$MULTITEST_URL" -o "$tmp_mt"; then
+            rm -f "$tmp_mt"
+            log_error "Не удалось скачать saveksme/multitest (${MULTITEST_URL})."
+            return 1
+        fi
+        local first_line
+        first_line=$(head -n1 "$tmp_mt" 2>/dev/null || true)
+        if [ ! -s "$tmp_mt" ] || [[ "$first_line" != "#!"* ]]; then
+            rm -f "$tmp_mt"
+            log_error "Скачанный файл не является валидным скриптом."
+            return 1
+        fi
+        install -m 0755 "$tmp_mt" "$MULTITEST_BIN"
+        rm -f "$tmp_mt"
+        log_success "Установлен: ${MULTITEST_BIN}"
     fi
 }
 
-run_vps_bench() {
-    local test_id="${1:-}"
-    if [ -z "$test_id" ]; then
-        submenu_vps_tests
-        return $?
+_find_latest_multitest_summary() {
+    local since_epoch="${1:-0}"
+    python3 - "$since_epoch" "${MT_SUMMARY_ROOT:-/tmp}" <<'PYEOF'
+import glob, os, sys
+since = int(sys.argv[1] or 0)
+roots = ["/tmp"]
+extra = sys.argv[2]
+if extra and extra not in roots:
+    roots.append(extra)
+cands = []
+for r in roots:
+    for p in glob.glob(os.path.join(r, "multitest-summary-*", "summary.txt")):
+        if os.path.isfile(p) and os.path.getsize(p) > 0:
+            mt = os.path.getmtime(p)
+            if since <= 0 or mt >= since - 2:
+                cands.append((mt, p))
+if cands:
+    cands.sort(reverse=True)
+    print(cands[0][1])
+PYEOF
+}
+
+analyze_multitest_summary() {
+    local summary_path="${1:-}"
+    if [ -z "$summary_path" ]; then
+        summary_path=$(_find_latest_multitest_summary 0)
+    fi
+    if [ -z "$summary_path" ] || [ ! -s "$summary_path" ]; then
+        log_warning "Отчёт Multitest (summary.txt) не найден — запустите 'node-mgr multitest' и прогоните пункт [13] Мультитест."
+        return 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        log_error "Требуется python3 для разбора summary.txt."
+        return 1
     fi
 
-    case "$test_id" in
-        --list|list|-l)
-            echo "Доступные внешние тесты (node-mgr bench <имя>):"
-            echo "  ipregion      — IP Region (bash <(wget -qO- https://ipregion.vrnt.xyz))"
-            echo "  geocheck-ing  — GeoCheck (curl -fsSL https://geocheck.ing | sh)"
-            echo "  censor-geo    — Censorcheck Geoblock (vernette/censorcheck --mode geoblock)"
-            echo "  censor-dpi    — Censorcheck DPI для РФ (vernette/censorcheck --mode dpi)"
-            echo "  iperf-ru      — iPerf3 до российских серверов (itdoginfo)"
-            echo "  yabs          — YABS (-4: диск, geekbench, iperf3 IPv4)"
-            echo "  ipcheck       — IP.Check.Place (-l en: блокировки зарубежных сервисов)"
-            echo "  benchsh       — Bench.sh (характеристики и скорость к зарубежным провайдерам)"
-            echo "  checkplace    — Check.Place (-EI: IPQuality)"
-            echo "  sysbench      — Sysbench CPU (--threads=1: оценка выделенного CPU)"
-            echo "Telegram мультитест-бот: @multitestus_bot"
-            return 0
-            ;;
-        ipregion)
-            _require_cmd wget || return 1
-            print_header "VPS TEST — IP REGION (ipregion.vrnt.xyz)"
-            bash <(wget -qO- https://ipregion.vrnt.xyz)
-            ;;
-        geocheck-ing)
-            _require_cmd curl || return 1
-            print_header "VPS TEST — GEOCHECK (geocheck.ing)"
-            curl -fsSL https://geocheck.ing | sh
-            ;;
-        censor-geo)
-            _require_cmd wget || return 1
-            print_header "VPS TEST — CENSORCHECK GEOBLOCK"
-            bash <(wget -qO- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh) --mode geoblock
-            ;;
-        censor-dpi)
-            _require_cmd wget || return 1
-            print_header "VPS TEST — CENSORCHECK DPI (РФ)"
-            bash <(wget -qO- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh) --mode dpi
-            ;;
-        iperf-ru)
-            _require_cmd wget || return 1
-            print_header "VPS TEST — RUSSIAN IPERF3 SERVERS"
-            bash <(wget -qO- https://github.com/itdoginfo/russian-iperf3-servers/raw/main/speedtest.sh)
-            ;;
-        yabs)
-            _require_cmd curl || return 1
-            print_header "VPS TEST — YABS (-4)"
-            curl -sL yabs.sh | bash -s -- -4
-            ;;
-        ipcheck)
-            _require_cmd curl || return 1
-            print_header "VPS TEST — IP.CHECK.PLACE (-l en)"
-            bash <(curl -Ls IP.Check.Place) -l en
-            ;;
-        benchsh)
-            _require_cmd wget || return 1
-            print_header "VPS TEST — BENCH.SH"
-            wget -qO- bench.sh | bash
-            ;;
-        checkplace)
-            _require_cmd curl || return 1
-            print_header "VPS TEST — CHECK.PLACE IPQUALITY (-EI)"
-            bash <(curl -Ls https://Check.Place) -EI
-            ;;
-        sysbench)
-            print_header "VPS TEST — SYSBENCH CPU (1 THREAD)"
-            if ! command -v sysbench >/dev/null 2>&1; then
-                if [ ! -t 0 ] || [ "${NON_INTERACTIVE:-false}" = true ]; then
-                    log_error "Пакет sysbench не установлен (apt-get install -y sysbench)."
-                    return 1
-                fi
-                local yn="" rc=0
-                prompt_yn "Пакет sysbench не установлен. Установить через apt-get?" "y" yn || rc=$?
-                [ "$rc" -eq "$RC_CANCEL" ] || [ "$yn" != "y" ] && return 0
-                apt-get update -qq && apt-get install -y -qq sysbench
+    local parsed_env py_tmp
+    py_tmp=$(mktemp)
+    cat <<'PYEOF' > "$py_tmp"
+import os, re, shlex, sys
+
+path = sys.argv[1]
+sys_info = {}
+tests = {}
+metrics = {}
+bests = {}
+svcs = {}
+
+with open(path, "r", encoding="utf-8", errors="ignore") as f:
+    for raw in f:
+        line = raw.rstrip("\r\n")
+        if not line:
+            continue
+        parts = line.split("\x1f")
+        kind = parts[0]
+        if kind == "sys" and len(parts) >= 3:
+            sys_info[parts[1]] = parts[2]
+        elif kind == "test" and len(parts) >= 5:
+            tests[parts[1]] = {"status": parts[2], "key": parts[3], "has": parts[4]}
+        elif kind == "metric" and len(parts) >= 4:
+            metrics.setdefault(parts[1], []).append((parts[2], parts[3]))
+        elif kind == "best" and len(parts) >= 5:
+            bests[parts[1]] = {"val": parts[2], "city": parts[3], "dir": parts[4]}
+        elif kind == "svc" and len(parts) >= 5:
+            svcs.setdefault(parts[1], []).append((parts[2], parts[3], parts[4]))
+
+def parse_size_mb(s):
+    if not s:
+        return None
+    m = re.findall(r"(\d+(?:[.,]\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB|T|G|M)?", s, re.I)
+    if not m:
+        return None
+    vals = []
+    for num_s, unit in m:
+        v = float(num_s.replace(",", "."))
+        u = (unit or "").upper()
+        if u in ("TB", "TIB", "T"):
+            v *= 1024 * 1024
+        elif u in ("GB", "GIB", "G"):
+            v *= 1024
+        elif u in ("",):
+            if v <= 128:
+                v *= 1024
+        vals.append(v)
+    return vals[0] if vals else None
+
+def parse_disk_gb(s):
+    if not s:
+        return None
+    m = re.findall(r"(\d+(?:[.,]\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB|T|G|M)?", s, re.I)
+    if not m:
+        return None
+    vals = []
+    for num_s, unit in m:
+        v = float(num_s.replace(",", "."))
+        u = (unit or "GB").upper()
+        if u in ("TB", "TIB", "T"):
+            v *= 1024
+        elif u in ("MB", "MIB", "M"):
+            v /= 1024.0
+        vals.append(v)
+    if not vals:
+        return None
+    return vals[0] if "free" in s.lower() else max(vals)
+
+def parse_speed_mbps(s):
+    if not s:
+        return None
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(Gbit/s|Gbps|Mbit/s|Mbps|Kbit/s|Kbps|GB/s|MB/s|KB/s)?", s, re.I)
+    if not m:
+        return None
+    v = float(m.group(1).replace(",", "."))
+    u = (m.group(2) or "Mbps").lower()
+    if u in ("gbit/s", "gbps"):
+        v *= 1000.0
+    elif u in ("kbit/s", "kbps"):
+        v /= 1000.0
+    elif u == "gb/s":
+        v *= 8000.0
+    elif u == "mb/s":
+        v *= 8.0
+    elif u == "kb/s":
+        v *= 0.008
+    return v
+
+country = (sys_info.get("country") or "??").strip().upper()
+is_ru = (country == "RU")
+role_guess = "BRIDGE (Российский мост)" if is_ru else "EXIT (Зарубежная Exit-нода)"
+
+blockers = []
+warnings = []
+recs = []
+
+virt = (sys_info.get("virt") or "unknown").strip()
+vlow = virt.lower()
+if any(x in vlow for x in ("openvz", "virtuozzo")):
+    blockers.append(f"Виртуализация {virt}: нет полноценного ядра/Docker/nftables/BBR")
+elif "lxc" in vlow:
+    warnings.append("Виртуализация LXC: возможны ограничения ядра на nftables и sch_cake/BBR")
+
+ram_mb = parse_size_mb(sys_info.get("ram", ""))
+if ram_mb is not None:
+    if ram_mb < 450:
+        blockers.append(f"Слишком мало RAM ({ram_mb:.0f} МБ < 512 МБ): Xray + Caddy + Docker будут падать по OOM")
+    elif ram_mb < 900:
+        warnings.append(f"RAM {ram_mb:.0f} МБ (< 1 ГБ): хватит для Xray+Caddy, но без мониторинга/тяжёлых правил")
+
+disk_gb = parse_disk_gb(sys_info.get("disk", ""))
+if disk_gb is not None:
+    if disk_gb < 3.0:
+        blockers.append(f"Мало места на диске ({disk_gb:.1f} ГБ < 3 ГБ)")
+    elif disk_gb < 6.0:
+        warnings.append(f"Мало места на диске ({disk_gb:.1f} ГБ < 6 ГБ — следите за логами Docker)")
+
+# CPU sysbench
+cpu_evs = None
+cpu_candidates = []
+if "sysbench_cpu" in tests and tests["sysbench_cpu"]["key"]:
+    cpu_candidates.append(tests["sysbench_cpu"]["key"])
+for _, val in metrics.get("sysbench_cpu", []):
+    cpu_candidates.append(val)
+for c in cpu_candidates:
+    m = re.search(r"(\d+(?:[.,]\d+)?)", c)
+    if m:
+        cpu_evs = float(m.group(1).replace(",", "."))
+        break
+if cpu_evs is not None and cpu_evs < 400.0:
+    warnings.append(f"Слабый/перегруженный CPU по sysbench ({cpu_evs:.0f} ev/s < 400) — возможны просадки под Reality")
+
+# Speed (iperf3_ru & bench_sh)
+iperf_best = bests.get("iperf3_ru", {})
+iperf_mbps = parse_speed_mbps(iperf_best.get("val", ""))
+if iperf_mbps is not None:
+    if iperf_mbps < 50.0:
+        blockers.append(f"Критически низкая скорость до РФ по iPerf3 ({iperf_mbps:.0f} Мбит/с < 50)")
+    elif iperf_mbps < 200.0:
+        warnings.append(f"Невысокая скорость до РФ по iPerf3 ({iperf_mbps:.0f} Мбит/с < 200)")
+
+bench_best = bests.get("bench_sh", {})
+bench_mbps = parse_speed_mbps(bench_best.get("val", ""))
+if bench_mbps is not None and bench_mbps < 100.0:
+    warnings.append(f"Слабый зарубежный канал по bench.sh ({bench_mbps:.0f} Мбит/с < 100)")
+
+# ТСПУ / RU reachability (tspu_check)
+tspu_rows = svcs.get("tspu_check", [])
+tspu_ok = sum(1 for _, st, _ in tspu_rows if st == "ok")
+tspu_tot = sum(1 for _, st, _ in tspu_rows if st in ("ok", "warn", "bad"))
+tspu_pct = None
+if tspu_tot > 0:
+    tspu_pct = int(round(tspu_ok * 100.0 / tspu_tot))
+elif "tspu_check" in tests:
+    m = re.search(r"(\d+)\s*%", tests["tspu_check"]["key"])
+    if m:
+        tspu_pct = int(m.group(1))
+
+if not is_ru and tspu_pct is not None:
+    if tspu_pct == 0:
+        warnings.append("IP/порт заблокирован из РФ по ТСПУ (0% доступно) — сервер подойдёт ТОЛЬКО за РФ-мостом")
+        recs.append("Подключайте только за РФ-мостом (Relay), прямой доступ из РФ не пройдёт.")
+    elif tspu_pct < 60:
+        warnings.append(f"Частичная блокировка ТСПУ из РФ ({tspu_pct}%) — рекомендуется работа через РФ-мост")
+        recs.append("Рекомендуется поставить за РФ-мост для стабильного подключения.")
+
+# Geoblocks & AI / YouTube & DPI
+ai_bad = []
+ai_re = re.compile(r"(youtube|googlevideo|google|gemini|chatgpt|openai|claude|anthropic|perplexity|copilot)", re.I)
+for tid in ("ip_check_place", "censorcheck_geoblock", "censorcheck_tlab"):
+    for name, st, _ in svcs.get(tid, []):
+        if st == "bad" and ai_re.search(name) and name not in ai_bad:
+            ai_bad.append(name)
+
+ip_reg_key = tests.get("ip_region", {}).get("key", "")
+ip_reg_ru = bool(re.search(r"(^|[\s,/|])RU($|[\s,/|])|Russia|Россия", ip_reg_key, re.I))
+
+if not is_ru:
+    if ai_bad or ip_reg_ru:
+        parts_msg = []
+        if ai_bad:
+            parts_msg.append(", ".join(ai_bad[:5]))
+        if ip_reg_ru:
+            parts_msg.append("ip_region=RU")
+        warnings.append(f"Ограничен доступ к сервисам ({'; '.join(parts_msg)}) — потребуется WARP или доп. маршрутизация")
+        recs.append("Включите локальный WARP (CFG_ENABLE_WARP=y) для ИИ/YouTube без рекламы.")
+else:
+    dpi_rows = svcs.get("censorcheck_dpi", [])
+    dpi_bad = sum(1 for _, st, _ in dpi_rows if st == "bad")
+    dpi_tot = sum(1 for _, st, _ in dpi_rows if st in ("ok", "warn", "bad"))
+    if dpi_tot > 0 and dpi_bad > 0 and dpi_bad * 2 >= dpi_tot:
+        warnings.append(f"Жёсткий DPI/ТСПУ на площадке РФ-моста (bad: {dpi_bad}/{dpi_tot})")
+
+# IPQuality
+ipq_rows = svcs.get("ip_quality", [])
+ipq_bad = sum(1 for _, st, _ in ipq_rows if st == "bad")
+ipq_warn = sum(1 for _, st, _ in ipq_rows if st == "warn")
+if (not is_ru and ipq_bad >= 1) or ipq_bad >= 2:
+    warnings.append(f"Замечания по чистоте IP (IPQuality: bad={ipq_bad}, warn={ipq_warn}) — возможны капчи Cloudflare/Google")
+
+ok_tests = [tid for tid, d in tests.items() if d["status"] == "ok"]
+err_tests = [tid for tid, d in tests.items() if d["status"] == "err"]
+
+speed_str_parts = []
+if iperf_best:
+    speed_str_parts.append(f"iPerf3 РФ: {iperf_best['val']} ({iperf_best['city']})")
+if bench_best:
+    speed_str_parts.append(f"bench.sh: {bench_best['val']} ({bench_best['city']})")
+if cpu_evs is not None:
+    speed_str_parts.append(f"Sysbench CPU: {cpu_evs:.0f} ev/s")
+
+svc_parts = []
+if tspu_pct is not None:
+    svc_parts.append(f"ТСПУ: {tspu_pct}%" + (f" ({tspu_ok}/{tspu_tot})" if tspu_tot else ""))
+if ipq_rows:
+    svc_parts.append(f"IPQuality: bad={ipq_bad}, warn={ipq_warn}")
+if ai_bad:
+    svc_parts.append(f"AI/YT blocked: {len(ai_bad)}")
+elif any(tid in svcs for tid in ("ip_check_place", "censorcheck_geoblock", "censorcheck_tlab")):
+    svc_parts.append("AI/YT: OK")
+
+if not recs:
+    if is_ru:
+        recs.append("Следующий шаг: node-mgr install -> [8] Настроить RU Bridge (HAProxy) + Shield.")
+    else:
+        recs.append("Следующий шаг: node-mgr auto-deploy (или node-mgr install -> [1]).")
+
+out = {
+    "MT_FILE": path,
+    "MT_LOC": f"{sys_info.get('country', '??')} / {sys_info.get('city', '—')} | {sys_info.get('asn', '—')}",
+    "MT_ROLE": role_guess,
+    "MT_HW": f"{sys_info.get('cores', '?')} vCPU | {sys_info.get('ram', '?')} RAM | {sys_info.get('disk', '?')} Disk | {virt}",
+    "MT_KERNEL": f"{sys_info.get('os', '?')} | {sys_info.get('kernel', '?')} | CC={sys_info.get('cc', '?')} | {sys_info.get('qdisc', '?')}",
+    "MT_TESTS": f"OK: {len(ok_tests)}, ERR: {len(err_tests)}" + (f" ({', '.join(ok_tests[:6])}{'...' if len(ok_tests)>6 else ''})" if ok_tests else ""),
+    "MT_SPEED": " | ".join(speed_str_parts) if speed_str_parts else "нет данных (прогоните iPerf3/bench.sh/sysbench)",
+    "MT_SVCS": " | ".join(svc_parts) if svc_parts else "нет данных (прогоните ТСПУ/IPQuality/IP Check Place)",
+    "MT_BLOCKERS": "\n".join(blockers),
+    "MT_WARNINGS": "\n".join(warnings),
+    "MT_REC": " ".join(recs),
+}
+for k, v in out.items():
+    print(f"{k}={shlex.quote(v)}")
+PYEOF
+    parsed_env=$(python3 "$py_tmp" "$summary_path") || {
+        rm -f "$py_tmp"
+        log_error "Ошибка разбора ${summary_path}."
+        return 1
+    }
+    rm -f "$py_tmp"
+
+    eval "$parsed_env"
+
+    box_top "MULTITEST — СВОДКА ИЗ ОТЧЁТА"
+    box_kv "Отчёт"       "$MT_FILE"
+    box_kv "Локация/ASN" "${MT_LOC} -> ${MT_ROLE}"
+    box_kv "Железо"      "$MT_HW"
+    box_kv "ОС / Ядро"   "$MT_KERNEL"
+    box_kv "Тесты"       "$MT_TESTS"
+    box_kv "Скорость/CPU" "$MT_SPEED"
+    box_kv "Сеть/Репут." "$MT_SVCS"
+    box_bottom
+    echo
+
+    box_top "ИТОГОВЫЙ ВЕРДИКТ ПО MULTITEST"
+    if [ -n "${MT_BLOCKERS:-}" ]; then
+        box_row "${RED}${BOLD}❌ НЕ ПОДОЙДЁТ${NC} — критические проблемы (${MT_ROLE}):"
+        while IFS= read -r b; do
+            [ -n "$b" ] && box_row "  ${RED}•${NC} ${b}"
+        done <<< "$MT_BLOCKERS"
+        if [ -n "${MT_WARNINGS:-}" ]; then
+            while IFS= read -r w; do
+                [ -n "$w" ] && box_row "  ${YELLOW}•${NC} ${w}"
+            done <<< "$MT_WARNINGS"
+        fi
+    elif [ -n "${MT_WARNINGS:-}" ]; then
+        box_row "${YELLOW}${BOLD}⚠️  ПОДОЙДЁТ С ОГОВОРКАМИ${NC} (${MT_ROLE}):"
+        while IFS= read -r w; do
+            [ -n "$w" ] && box_row "  ${YELLOW}•${NC} ${w}"
+        done <<< "$MT_WARNINGS"
+        box_row "  ${DIM}${MT_REC}${NC}"
+    else
+        box_row "${GREEN}${BOLD}✅ ПОДОЙДЁТ ИДЕАЛЬНО${NC} (${MT_ROLE})"
+        box_row "  ${DIM}${MT_REC}${NC}"
+    fi
+    box_bottom
+    echo
+}
+
+run_multitest() {
+    local subcmd="${1:-run}"
+    local arg="${2:-}"
+    case "$subcmd" in
+        run|"")
+            _ensure_multitest || return 1
+            local start_ts latest
+            start_ts=$(date +%s)
+            MT_SUMMARY_ROOT="/tmp" "$MULTITEST_BIN" || true
+            latest=$(_find_latest_multitest_summary "$start_ts")
+            if [ -n "$latest" ] && [ -s "$latest" ]; then
+                echo
+                analyze_multitest_summary "$latest"
+            else
+                echo
+                log_info "Отчёт summary.txt не создан (выберите пункт [13] Мультитест внутри multitest, затем: node-mgr multitest verdict)."
             fi
-            sysbench cpu run --threads=1
+            ;;
+        verdict|analyze)
+            analyze_multitest_summary "$arg"
+            ;;
+        pair)
+            _ensure_multitest || return 1
+            if [ -n "$arg" ]; then
+                "$MULTITEST_BIN" --pair "$arg"
+            else
+                "$MULTITEST_BIN" --pair
+            fi
+            ;;
+        install|update)
+            _ensure_multitest force
+            ;;
+        -h|--help|help)
+            echo "Использование: node-mgr multitest [КОМАНДА]"
+            echo "  run (по умолч.) — установить/запустить saveksme/multitest и сразу вывести вердикт"
+            echo "  verdict [FILE]  — разобрать последний (или указанный) summary.txt и выдать вердикт"
+            echo "  pair [CODE]     — привязать сервер к Telegram-боту @multitestus_bot"
+            echo "  install         — установить или обновить /usr/local/bin/multitest"
             ;;
         *)
-            log_error "Неизвестный тест: $test_id (список: node-mgr bench --list)"
+            log_error "Неизвестная подкоманда multitest: $subcmd (используйте: node-mgr multitest --help)"
             return 2
             ;;
     esac
@@ -7464,7 +7769,7 @@ show_help() {
 
   Основные команды тулкита (v${SCRIPT_VERSION}):
     precheck | fit               Первичная проверка VPS (железо, IP-репутация, связность -> вердикт)
-    bench [test]                 Внешние тесты VPS (YABS, IP.Check.Place, iPerf3 РФ, Censorcheck, Sysbench)
+    multitest [run|verdict|pair|install] Единый тест VPS (saveksme/multitest) + авто-вердикт по summary.txt
     auto-deploy                  Полное авто-развертывание (Caddy L4: Vision + XHTTP Reality + WARP + API)
     diagnose [-q|--no-net|--json] Диагностика ноды (33 чека, Score 0..100, отчёт, JSON-экспорт)
     doctor                       Аудит безопасности и открытых портов (API/Docker/SSH/Shield/TLS-in-TLS)
@@ -7546,7 +7851,7 @@ submenu_network_tests() {
         echo -e "    ${ORANGE}${BOLD}[3]${NC} CensorCheck (ТСПУ / 16 КБ) ${DIM}проверка DPI, DNS-подмены и обрыва зарубежных хостингов${NC}"
         echo -e "    ${ORANGE}${BOLD}[4]${NC} GeoCheck (страна сервисов) ${DIM}YouTube GL/GGC, Gemini, ChatGPT, Cloudflare, гео-базы${NC}"
         echo -e "    ${ORANGE}${BOLD}[5]${NC} IPQuality (репутация IP)   ${DIM}Scamalytics, proxycheck, ipinfo, IP2Location, AbuseIPDB${NC}"
-        echo -e "    ${ORANGE}${BOLD}[6]${NC} Внешние тесты и бенчмарки VPS ${DIM}YABS, IP.Check.Place, iPerf3 РФ, Censorcheck, Sysbench${NC}"
+        echo -e "    ${ORANGE}${BOLD}[6]${NC} Multitest (saveksme/multitest) ${DIM}единый комбайн тестов VPS + авто-вердикт и @multitestus_bot${NC}"
         echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад в главное меню${NC}"
         echo
         local sc="" rc=0
@@ -7563,41 +7868,28 @@ submenu_network_tests() {
                 [ "$qrc" -eq "$RC_CANCEL" ] && continue
                 _menu_exec run_ipquality "$qip"
                 ;;
-            6) submenu_vps_tests ;;
+            6) submenu_multitest ;;
         esac
     done
 }
 
-submenu_vps_tests() {
+submenu_multitest() {
     while true; do
-        print_header "ВНЕШНИЕ ТЕСТЫ И БЕНЧМАРКИ VPS (node-mgr bench)"
-        echo -e "    ${ORANGE}${BOLD}[1]${NC} IP Region              ${DIM}ipregion.vrnt.xyz${NC}"
-        echo -e "    ${ORANGE}${BOLD}[2]${NC} GeoCheck               ${DIM}geocheck.ing${NC}"
-        echo -e "    ${ORANGE}${BOLD}[3]${NC} CensorCheck (Geoblock) ${DIM}зарубежные ноды — vernette/censorcheck --mode geoblock${NC}"
-        echo -e "    ${ORANGE}${BOLD}[4]${NC} CensorCheck (DPI)      ${DIM}серверы РФ — vernette/censorcheck --mode dpi${NC}"
-        echo -e "    ${ORANGE}${BOLD}[5]${NC} iPerf3 (РФ серверы)    ${DIM}itdoginfo/russian-iperf3-servers${NC}"
-        echo -e "    ${ORANGE}${BOLD}[6]${NC} YABS (-4)              ${DIM}CPU / Disk / iPerf3 IPv4${NC}"
-        echo -e "    ${ORANGE}${BOLD}[7]${NC} IP.Check.Place (-l en) ${DIM}блокировки зарубежных сервисов${NC}"
-        echo -e "    ${ORANGE}${BOLD}[8]${NC} Bench.sh               ${DIM}железо и скорость к зарубежным провайдерам${NC}"
-        echo -e "    ${ORANGE}${BOLD}[9]${NC} IPQuality (Check.Place) ${DIM}Check.Place -EI${NC}"
-        echo -e "    ${ORANGE}${BOLD}[10]${NC} Sysbench CPU          ${DIM}sysbench cpu run --threads=1 (оценка выделенного CPU)${NC}"
+        print_header "MULTITEST (saveksme/multitest) + АВТО-ВЕРДИКТ"
+        echo -e "    ${ORANGE}${BOLD}[1]${NC} Запустить Multitest             ${DIM}выбор тестов -> автоматический вердикт по summary.txt${NC}"
+        echo -e "    ${ORANGE}${BOLD}[2]${NC} Вердикт по последнему отчёту    ${DIM}разбор последнего /tmp/multitest-summary-*/summary.txt${NC}"
+        echo -e "    ${ORANGE}${BOLD}[3]${NC} Привязать к @multitestus_bot    ${DIM}multitest --pair (сводка-альбом и запуск из Telegram)${NC}"
+        echo -e "    ${ORANGE}${BOLD}[4]${NC} Установить / обновить multitest ${DIM}/usr/local/bin/multitest${NC}"
         echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад${NC}"
-        echo -e "    ${DIM}Telegram мультитест-бот: @multitestus_bot${NC}"
         echo
-        local bc="" rc=0
-        prompt_choice "Выбор [1-10, 0=Назад]: " 10 bc || rc=$?
-        [ "$rc" -eq "$RC_CANCEL" ] || [ "$bc" = "0" ] && return 0
-        case "$bc" in
-            1)  _menu_exec run_vps_bench ipregion ;;
-            2)  _menu_exec run_vps_bench geocheck-ing ;;
-            3)  _menu_exec run_vps_bench censor-geo ;;
-            4)  _menu_exec run_vps_bench censor-dpi ;;
-            5)  _menu_exec run_vps_bench iperf-ru ;;
-            6)  _menu_exec run_vps_bench yabs ;;
-            7)  _menu_exec run_vps_bench ipcheck ;;
-            8)  _menu_exec run_vps_bench benchsh ;;
-            9)  _menu_exec run_vps_bench checkplace ;;
-            10) _menu_exec run_vps_bench sysbench ;;
+        local mc="" rc=0
+        prompt_choice "Выбор [1-4, 0=Назад]: " 4 mc || rc=$?
+        [ "$rc" -eq "$RC_CANCEL" ] || [ "$mc" = "0" ] && return 0
+        case "$mc" in
+            1) _menu_exec run_multitest run ;;
+            2) _menu_exec analyze_multitest_summary ;;
+            3) _menu_exec run_multitest pair ;;
+            4) _menu_exec run_multitest install ;;
         esac
     done
 }
@@ -7832,8 +8124,8 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     if [ $# -gt 0 ]; then shift; fi
 
     case "$cmd" in
-        precheck|fit|--precheck)           run_precheck ;;
-        bench|vps-tests|--bench)           run_vps_bench "${1:-}" ;;
+        precheck|fit|--precheck)                     run_precheck ;;
+        multitest|mt|bench|vps-tests|--multitest|--bench) run_multitest "${1:-}" "${2:-}" ;;
         auto-deploy|--auto-deploy)         run_api_auto_deploy ;;
         diagnose|diag|--diagnose)          run_diagnose "${1:-full}" ;;
         doctor|--doctor)                   run_doctor ;;
