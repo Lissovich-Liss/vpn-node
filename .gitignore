@@ -1,0 +1,5 @@
+deploy.secret
+*.secret
+*.env
+.DS_Store
+.agents/

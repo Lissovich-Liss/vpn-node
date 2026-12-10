@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#  LissVPN Node Orchestrator & Diagnostic Toolkit v4.8.0 (node-mgr)
+#  LissVPN Node Orchestrator & Diagnostic Toolkit v5.0.0 (node-mgr)
 #  Repository: https://github.com/Lissovich-Liss/vpn-node
-#  Remnawave API Auto-Deploy • Caddy L4 (Reality Vision + XHTTP TLS + /certs:ro)
-#  Cloudflare WARP AI Routing (Gemini + OpenAI) • Anti-Detect • Highload + CAKE
+#  Remnawave API Auto-Deploy • Caddy L4 (Reality Vision + XHTTP Reality)
+#  nftables Shield (Blocklists + CGNAT-safe Fail2ban) • Censor/Geo/IPQuality
+#  Cloudflare WARP AI Routing (Gemini + OpenAI) • Highload + CAKE
 # ==============================================================================
 
 set -Eeuo pipefail
@@ -38,7 +39,7 @@ readonly DIM=$'\033[2m'
 # ═══════════════════════════════════════════════════════════════════
 #  Константы, пути и стейт диагностики
 # ═══════════════════════════════════════════════════════════════════
-readonly SCRIPT_VERSION="4.8.0"
+readonly SCRIPT_VERSION="5.0.0"
 readonly BIN_PATH="/usr/local/bin/node-mgr"
 readonly REPO_RAW_URL="https://raw.githubusercontent.com/Lissovich-Liss/vpn-node/main/node-mgr.sh"
 readonly INSTALL_LOG="/var/log/remnanode-install.log"
@@ -49,6 +50,10 @@ readonly FIX_LOG="${ND_STATE_DIR}/applied-fixes.log"
 readonly API_STATE_FILE="${ND_STATE_DIR}/remnawave-api.env"
 readonly WARP_STATE_FILE="${ND_STATE_DIR}/warp.env"
 readonly PROTECT_OUT_DIR="${ND_STATE_DIR}/protect"
+readonly SHIELD_CONF="/etc/node-mgr-shield.conf"
+readonly SHIELD_DIR="${ND_STATE_DIR}/shield"
+readonly SHIELD_NFT_TABLE="liss_shield"
+readonly RC_CANCEL=130
 readonly ND_DROPIN_PREFIX="99-lissvpn"
 readonly ND_BOX_W=70
 
@@ -101,7 +106,7 @@ trap '_cleanup_on_exit' EXIT
 NON_INTERACTIVE="${NON_INTERACTIVE:-false}"
 CONFIG_FILE="${CONFIG_FILE:-/etc/remnanode-install.conf}"
 
-# Переменные для API-автоматизации Remnawave (Caddy L4: Reality Vision + XHTTP TLS + WARP)
+# Переменные для API-автоматизации Remnawave (Caddy L4: Reality Vision + XHTTP Reality + WARP)
 REMNAWAVE_API_URL="${REMNAWAVE_API_URL:-}"
 REMNAWAVE_API_TOKEN="${REMNAWAVE_API_TOKEN:-}"
 NODE_NAME="${NODE_NAME:-}"
@@ -109,7 +114,6 @@ NODE_ADDRESS="${NODE_ADDRESS:-}"
 SELF_STEAL_DOMAIN="${SELF_STEAL_DOMAIN:-}"
 XHTTP_STEAL_DOMAIN="${XHTTP_STEAL_DOMAIN:-}"
 XHTTP_PATH="${XHTTP_PATH:-}"
-CFG_XHTTP_CDN="${CFG_XHTTP_CDN:-n}"
 CFG_FINGERPRINT="${CFG_FINGERPRINT:-chrome}"
 CFG_HOST_TAG="${CFG_HOST_TAG:-}"
 CFG_HOST_HIDDEN="${CFG_HOST_HIDDEN:-n}"
@@ -158,6 +162,18 @@ CFG_NETBIRD_SETUP_KEY="${CFG_NETBIRD_SETUP_KEY:-}"
 CFG_INSTALL_MONITORING="${CFG_INSTALL_MONITORING:-n}"
 CFG_INSTANCE_NAME="${CFG_INSTANCE_NAME:-}"
 CFG_GRAFANA_IP="${CFG_GRAFANA_IP:-}"
+
+# Shield / nftables Anti-Scanner / CGNAT-safe Fail2ban / IPQuality
+CFG_STEALTH_ICMP="${CFG_STEALTH_ICMP:-y}"
+CFG_DOCKER_GUARD="${CFG_DOCKER_GUARD:-y}"
+CFG_BAN_SCOPE="${CFG_BAN_SCOPE:-except-xray}"
+CFG_BLOCKLISTS="${CFG_BLOCKLISTS:-antiscanner skipa}"
+BLOCKLIST_URL_antiscanner="${BLOCKLIST_URL_antiscanner:-https://raw.githubusercontent.com/shadow-netlab/traffic-guard-lists/main/public/antiscanner.list}"
+BLOCKLIST_URL_skipa="${BLOCKLIST_URL_skipa:-https://raw.githubusercontent.com/tread-lightly/CyberOK_Skipa_ips/main/lists/skipa_cidr.txt}"
+CFG_TRUSTED_IPS="${CFG_TRUSTED_IPS:-}"
+CFG_TG_BOT_TOKEN="${CFG_TG_BOT_TOKEN:-}"
+CFG_TG_CHAT_ID="${CFG_TG_CHAT_ID:-}"
+CFG_ABUSEIPDB_KEY="${CFG_ABUSEIPDB_KEY:-}"
 
 STATUS_NETWORK="пропущен"
 STATUS_DOCKER="пропущен"
@@ -254,7 +270,7 @@ print_banner() {
     cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "?")
     qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "?")
     echo
-    echo -e "  ${ORANGE}${BOLD}🦊 LISSVPN NODE ORCHESTRATOR${NC}  ${GRAPHITE}v${SCRIPT_VERSION} · Caddy L4 (Reality + XHTTP TLS) + WARP${NC}"
+    echo -e "  ${ORANGE}${BOLD}🦊 LISSVPN NODE ORCHESTRATOR${NC}  ${GRAPHITE}v${SCRIPT_VERSION} · Caddy L4 (Reality Vision + XHTTP Reality) + WARP${NC}"
     ui_rule "━"
     echo -e "  ${GRAPHITE}$(date -u +'%Y-%m-%d %H:%M UTC') · ${WHITE}$(hostname)${GRAPHITE} · $(detect_virt) · TCP: ${ORANGE}${cc}+${qdisc}${GRAPHITE} · IP: ${WHITE}${NODE_IP:-...}${NC}"
 }
@@ -513,17 +529,6 @@ get_saved_xhttp_path() {
     echo "${xp:-$DEFAULT_XHTTP_PATH}"
 }
 
-get_saved_xhttp_cdn() {
-    local xcdn=""
-    if [ -f "$API_STATE_FILE" ]; then
-        xcdn=$(grep -E '^(CFG_XHTTP_CDN|XHTTP_CDN)=' "$API_STATE_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '[:space:]"'\''' || true)
-    fi
-    if [ -z "$xcdn" ] && [ -f "$CADDY_DIR/.env" ]; then
-        xcdn=$(grep -E '^XHTTP_CDN=' "$CADDY_DIR/.env" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]"'\''' || true)
-    fi
-    echo "${xcdn:-${CFG_XHTTP_CDN:-y}}"
-}
-
 get_saved_cert_type() {
     local ct=""
     if [ -f "$CADDY_DIR/.env" ]; then
@@ -603,6 +608,50 @@ download_with_progress() {
     return 1
 }
 
+is_cancel_token() {
+    local val="${1:-}" allow_zero="${2:-0}"
+    val=$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]' | xargs 2>/dev/null || printf '%s' "$val")
+    if [ "$allow_zero" = "0" ] && [ "$val" = "0" ]; then
+        return 0
+    fi
+    case "$val" in
+        q|quit|b|back|cancel|отмена|назад) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+prompt_input() {
+    local prompt="$1"
+    local result_var="$2"
+    local default="${3:-}"
+    local secret="${4:-0}"
+    local allow_zero="${5:-0}"
+
+    if [ "${NON_INTERACTIVE:-false}" = true ]; then
+        printf -v "$result_var" '%s' "$default"
+        return 0
+    fi
+
+    local _inp=""
+    if [ "$secret" = "1" ]; then
+        read -s -p "  ${ORANGE}>${NC} ${prompt} ${DIM}(0/q=отмена)${NC}: " -r _inp || { echo; return "$RC_CANCEL"; }
+        echo
+    else
+        read -p "  ${ORANGE}>${NC} ${prompt} ${DIM}(0/q=отмена)${NC}: " -r _inp || return "$RC_CANCEL"
+    fi
+
+    if is_cancel_token "$_inp" "$allow_zero"; then
+        log_info "Отменено — возврат в предыдущее меню."
+        return "$RC_CANCEL"
+    fi
+
+    if [ -z "$_inp" ] && [ -n "$default" ]; then
+        _inp="$default"
+    fi
+    printf -v "$result_var" '%s' "$_inp"
+    return 0
+}
+
 prompt_choice() {
     local prompt="$1"
     local max="$2"
@@ -614,17 +663,22 @@ prompt_choice() {
         return 0
     fi
 
+    local _choice=""
     while true; do
-        read -p "  ${ORANGE}>${NC} $prompt" -r _choice
+        read -p "  ${ORANGE}>${NC} $prompt" -r _choice || { printf -v "$result_var" '%s' "0"; return "$RC_CANCEL"; }
+        if is_cancel_token "$_choice" "0"; then
+            printf -v "$result_var" '%s' "0"
+            return "$RC_CANCEL"
+        fi
         if [ -z "$_choice" ] && [ -n "$default" ]; then
             printf -v "$result_var" '%s' "$default"
             return 0
         fi
-        if [[ "$_choice" =~ ^[0-9]+$ ]] && [ "$_choice" -ge 0 ] && [ "$_choice" -le "$max" ]; then
+        if [[ "$_choice" =~ ^[0-9]+$ ]] && [ "$_choice" -ge 1 ] && [ "$_choice" -le "$max" ]; then
             printf -v "$result_var" '%s' "$_choice"
             return 0
         fi
-        log_warning "Неверный выбор. Введите число от 0 до $max."
+        log_warning "Неверный выбор. Введите число от 1 до $max (или 0/q для возврата)."
     done
 }
 
@@ -638,15 +692,19 @@ prompt_yn() {
         if [[ "$val" =~ ^[Yy]$ ]]; then return 0; else return 1; fi
     fi
 
+    local _answer=""
     while true; do
-        read -p "  ${ORANGE}>${NC} $prompt" -r _answer
-        _answer="${_answer:-$default}"
-        if [[ "$_answer" =~ ^[Yy]$ ]]; then
-            return 0
-        elif [[ "$_answer" =~ ^[Nn]$ ]]; then
-            return 1
+        read -p "  ${ORANGE}>${NC} $prompt ${DIM}(0/q=назад)${NC}: " -r _answer || return "$RC_CANCEL"
+        if is_cancel_token "$_answer" "0"; then
+            log_info "Отменено — возврат в предыдущее меню."
+            return "$RC_CANCEL"
         fi
-        log_warning "Введите y или n."
+        _answer="${_answer:-$default}"
+        case "${_answer,,}" in
+            y|yes|д|да) return 0 ;;
+            n|no|н|нет) return 1 ;;
+            *) log_warning "Введите y/n (или 0/q для отмены)." ;;
+        esac
     done
 }
 
@@ -710,6 +768,7 @@ detect_package_manager() {
 _init_env() {
     check_root
     self_install
+    load_shield_conf
     if [ -z "${NODE_IP:-}" ]; then
         NODE_IP=$(get_server_ip)
     fi
@@ -856,6 +915,39 @@ backup_existing_config() {
     fi
 }
 
+load_shield_conf() {
+    [ -f "$SHIELD_CONF" ] || return 0
+    local _shield_vars="CFG_STEALTH_ICMP CFG_DOCKER_GUARD CFG_BAN_SCOPE CFG_BLOCKLISTS CFG_TRUSTED_IPS CFG_TG_BOT_TOKEN CFG_TG_CHAT_ID CFG_ABUSEIPDB_KEY"
+    local key value
+    while IFS='=' read -r key value; do
+        if [[ "$key" =~ ^[[:space:]]*# ]] || [ -z "$key" ]; then continue; fi
+        key=$(echo "$key" | xargs)
+        value="${value#\"}" ; value="${value%\"}"
+        value="${value#\'}" ; value="${value%\'}"
+        if echo " $_shield_vars " | grep -q " $key "; then
+            printf -v "$key" '%s' "$value"
+        fi
+    done < "$SHIELD_CONF"
+}
+
+save_shield_conf() {
+    mkdir -p "$(dirname "$SHIELD_CONF")" "$SHIELD_DIR"
+    umask 077
+    cat > "$SHIELD_CONF" << EOF
+# LissVPN Shield & Anti-Scanner Config (v${SCRIPT_VERSION})
+CFG_STEALTH_ICMP="${CFG_STEALTH_ICMP:-y}"
+CFG_DOCKER_GUARD="${CFG_DOCKER_GUARD:-y}"
+CFG_BAN_SCOPE="${CFG_BAN_SCOPE:-except-xray}"
+CFG_BLOCKLISTS="${CFG_BLOCKLISTS:-antiscanner skipa}"
+CFG_TRUSTED_IPS="${CFG_TRUSTED_IPS:-}"
+CFG_TG_BOT_TOKEN="${CFG_TG_BOT_TOKEN:-}"
+CFG_TG_CHAT_ID="${CFG_TG_CHAT_ID:-}"
+CFG_ABUSEIPDB_KEY="${CFG_ABUSEIPDB_KEY:-}"
+EOF
+    chmod 600 "$SHIELD_CONF"
+    umask 022
+}
+
 load_config_file() {
     local config_file="${1:-$CONFIG_FILE}"
     if [ -f "$config_file" ]; then
@@ -869,7 +961,7 @@ load_config_file() {
             log_warning "Конфиг-файл $config_file доступен на запись группе/другим (права: $file_perms)"
         fi
         log_info "Загрузка конфигурации из $config_file"
-        local _allowed_vars="REMNAWAVE_API_URL REMNAWAVE_API_TOKEN NODE_NAME NODE_ADDRESS SELF_STEAL_DOMAIN XHTTP_STEAL_DOMAIN XHTTP_PATH CFG_XHTTP_CDN CFG_FINGERPRINT CFG_HOST_TAG CFG_HOST_HIDDEN CFG_NODE_ROLE RELAY_EXIT_ADDRESS RELAY_EXIT_SNI RELAY_EXIT_PORT RELAY_EXIT_UUID RELAY_EXIT_PBK RELAY_EXIT_SID RELAY_EXIT_FP CFG_RELAY_YOUTUBE_DIRECT CFG_RELAY_RU_DIRECT SELF_STEAL_PORT VISION_INBOUND_PORT XHTTP_INBOUND_PORT CFG_ENABLE_WARP WARP_SOCKS_PORT WARP_LICENSE_KEY WARP_PRIVATE_KEY WARP_IPV6 WARP_RESERVED WARP_ENDPOINT WARP_PUBLIC_KEY CFG_SECRET_KEY CFG_NODE_PORT CFG_PANEL_IP CFG_INSTALL_XRAY CFG_DOMAIN CFG_CERT_TYPE CFG_CLOUDFLARE_TOKEN CFG_CADDY_PORT CFG_APPLY_NETWORK CFG_SETUP_UFW CFG_INSTALL_FAIL2BAN CFG_INSTALL_NETBIRD CFG_NETBIRD_SETUP_KEY CFG_INSTALL_MONITORING CFG_INSTANCE_NAME CFG_GRAFANA_IP NON_INTERACTIVE"
+        local _allowed_vars="REMNAWAVE_API_URL REMNAWAVE_API_TOKEN NODE_NAME NODE_ADDRESS SELF_STEAL_DOMAIN XHTTP_STEAL_DOMAIN XHTTP_PATH CFG_XHTTP_CDN CFG_FINGERPRINT CFG_HOST_TAG CFG_HOST_HIDDEN CFG_NODE_ROLE RELAY_EXIT_ADDRESS RELAY_EXIT_SNI RELAY_EXIT_PORT RELAY_EXIT_UUID RELAY_EXIT_PBK RELAY_EXIT_SID RELAY_EXIT_FP CFG_RELAY_YOUTUBE_DIRECT CFG_RELAY_RU_DIRECT SELF_STEAL_PORT VISION_INBOUND_PORT XHTTP_INBOUND_PORT CFG_ENABLE_WARP WARP_SOCKS_PORT WARP_LICENSE_KEY WARP_PRIVATE_KEY WARP_IPV6 WARP_RESERVED WARP_ENDPOINT WARP_PUBLIC_KEY CFG_SECRET_KEY CFG_NODE_PORT CFG_PANEL_IP CFG_INSTALL_XRAY CFG_DOMAIN CFG_CERT_TYPE CFG_CLOUDFLARE_TOKEN CFG_CADDY_PORT CFG_APPLY_NETWORK CFG_SETUP_UFW CFG_INSTALL_FAIL2BAN CFG_INSTALL_NETBIRD CFG_NETBIRD_SETUP_KEY CFG_INSTALL_MONITORING CFG_INSTANCE_NAME CFG_GRAFANA_IP CFG_STEALTH_ICMP CFG_DOCKER_GUARD CFG_BAN_SCOPE CFG_BLOCKLISTS CFG_TRUSTED_IPS CFG_TG_BOT_TOKEN CFG_TG_CHAT_ID CFG_ABUSEIPDB_KEY NON_INTERACTIVE"
         while IFS='=' read -r key value; do
             if [[ "$key" =~ ^[[:space:]]*# ]]; then continue; fi
             if [ -z "$key" ]; then continue; fi
@@ -922,29 +1014,6 @@ validate_domain_dns() {
         return 1
     fi
     log_success "DNS настроен корректно: ${domain} -> ${dns_ip}"
-    return 0
-}
-
-validate_domain_dns_cdn() {
-    local domain="${1#\*.}"
-    local server_ip="${2:-$NODE_IP}"
-    log_info "Проверка DNS (Cloudflare CDN) для ${domain}..."
-    local dns_ip=""
-    if command -v dig >/dev/null 2>&1; then
-        dns_ip=$(dig +short "$domain" A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | tail -1 || true)
-    fi
-    if [ -z "$dns_ip" ]; then
-        dns_ip=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1; exit}' || true)
-    fi
-    if [ -z "$dns_ip" ]; then
-        log_warning "Не удалось получить IPv4 для домена ${domain}"
-        return 1
-    fi
-    if [ "$dns_ip" = "$server_ip" ]; then
-        log_info "DNS ${domain} -> ${dns_ip} (пока напрямую; после выпуска SSL включите оранжевое облако Cloudflare + Full (strict))"
-        return 0
-    fi
-    log_success "DNS за Cloudflare CDN (Proxied): ${domain} -> ${dns_ip} (IP ноды ${server_ip} скрыт)"
     return 0
 }
 
@@ -1950,8 +2019,7 @@ opt_shaper() {
         if [[ "$link_spd" =~ ^[0-9]+$ ]] && [ "$link_spd" -gt 10 ] && [ "$link_spd" -le 25000 ]; then
             def_bw=$(( link_spd * 95 / 100 ))
         fi
-        read -p "  ${ORANGE}>${NC} Лимит канала для CAKE Fair Queueing в Мбит/с (95% от порта VPS) [${def_bw}]: " -r bw_mbit
-        bw_mbit="${bw_mbit:-$def_bw}"
+        prompt_input "Лимит канала для CAKE Fair Queueing в Мбит/с (95% от порта VPS) [${def_bw}]" bw_mbit "$def_bw" || return $?
     fi
     bw_mbit="${bw_mbit:-950}"
     if ! [[ "$bw_mbit" =~ ^[0-9]+$ ]] || [ "$bw_mbit" -lt 10 ]; then
@@ -2134,8 +2202,10 @@ run_bbr3_xanmod() {
         fi
     fi
 
-    if ! prompt_yn "Установить пакет linux-xanmod-${xanmod_level} из ветки '${suite}' (потребуется перезагрузка)? (y/n): " "y"; then
-        return 0
+    local yn_rc=0
+    prompt_yn "Установить пакет linux-xanmod-${xanmod_level} из ветки '${suite}' (потребуется перезагрузка)? (y/n)" "y" || yn_rc=$?
+    if [ "$yn_rc" -ne 0 ]; then
+        return "$yn_rc"
     fi
 
     if ! command -v gpg >/dev/null 2>&1; then install_package gnupg; fi
@@ -2301,6 +2371,22 @@ generate_x25519_keypair() {
     echo "${priv}:${pub}"
 }
 
+# Вычисление Reality Public Key (X25519) из Private Key (PKCS8 DER ASN.1 prefix)
+x25519_pubkey() {
+    local priv="${1:-}" b64
+    [ -n "$priv" ] || return 1
+    b64=$(printf '%s' "$priv" | tr -- '-_' '+/' | tr -d '\r\n ')
+    case $(( ${#b64} % 4 )) in
+        2) b64="${b64}==" ;;
+        3) b64="${b64}=" ;;
+    esac
+    {
+        printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'
+        { printf '%s' "$b64" | base64 -d 2>/dev/null || printf '%s' "$b64" | base64 -D 2>/dev/null; }
+    } | openssl pkey -inform DER -pubout -outform DER 2>/dev/null \
+      | tail -c 32 | base64 | tr '+/' '-_' | tr -d '=\n'
+}
+
 # ── Шаблоны маскировки в /opt/html ────────────────────────────────
 TEMPLATES=(
     "10gag:Сайт мемов (10gag)"
@@ -2368,11 +2454,12 @@ select_and_download_template() {
         i=$((i + 1))
     done
     printf "    ${ORANGE}%2d)${NC} ${YELLOW}Случайный шаблон${NC}\n" "$i"
+    printf "     ${ORANGE}0)${NC} ${GRAPHITE}Назад / Отмена${NC}\n"
     echo
 
     local tmpl_choice="$i"
     if [ "${NON_INTERACTIVE:-false}" != true ]; then
-        prompt_choice "Номер шаблона [1-$i]: " "$i" tmpl_choice "$i"
+        prompt_choice "Номер шаблона [1-$i, 0=Назад]: " "$i" tmpl_choice "$i" || return $?
     fi
 
     local entry
@@ -2535,8 +2622,9 @@ install_caddy_selfsteal() {
 
     if check_existing_caddy && [ "${NON_INTERACTIVE:-false}" != true ]; then
         log_warning "Caddy L4 Selfsteal уже установлен в $CADDY_DIR"
-        echo -e "    ${ORANGE}1)${NC} Пропустить   ${ORANGE}2)${NC} Перезаписать (с бэкапом)"
-        local cc; prompt_choice "Выбор [1-2]: " 2 cc "1"
+        echo -e "    ${ORANGE}1)${NC} Пропустить   ${ORANGE}2)${NC} Перезаписать (с бэкапом)   ${ORANGE}0)${NC} Назад"
+        local cc=""
+        prompt_choice "Выбор [1-2, 0=Назад, Enter=1]: " 2 cc "1" || return $?
         if [ "$cc" = "1" ]; then
             STATUS_CADDY="уже установлен"
             DETAIL_CADDY_DOMAIN=$(get_saved_caddy_domain)
@@ -2551,7 +2639,7 @@ install_caddy_selfsteal() {
     local domain="${SELF_STEAL_DOMAIN:-${CFG_DOMAIN:-}}"
     if [ "${NON_INTERACTIVE:-false}" != true ] && [ -z "$domain" ]; then
         while [ -z "$domain" ]; do
-            read -p "  ${ORANGE}>${NC} 1-й поддомен для VLESS Reality Vision (SELF_STEAL_DOMAIN): " -r domain
+            prompt_input "1-й поддомен для VLESS Reality Vision (SELF_STEAL_DOMAIN)" domain || return $?
             domain=$(echo "$domain" | tr -d '[:space:]' | sed 's|^https\?://||;s|/.*$||')
             if ! [[ "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.[a-zA-Z]{2,}$ ]]; then
                 log_warning "Некорректный формат домена!"
@@ -2570,8 +2658,7 @@ install_caddy_selfsteal() {
             xdomain="$def_xhttp_dom"
         else
             while [ -z "$xdomain" ]; do
-                read -p "  ${ORANGE}>${NC} 2-й поддомен для VLESS XHTTP TLS (XHTTP_STEAL_DOMAIN) [${def_xhttp_dom}]: " -r xdomain
-                xdomain="${xdomain:-$def_xhttp_dom}"
+                prompt_input "2-й поддомен для VLESS XHTTP Reality (XHTTP_STEAL_DOMAIN) [${def_xhttp_dom}]" xdomain "$def_xhttp_dom" || return $?
                 xdomain=$(echo "$xdomain" | tr -d '[:space:]' | sed 's|^https\?://||;s|/.*$||')
                 if ! [[ "$xdomain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.[a-zA-Z]{2,}$ ]]; then
                     log_warning "Некорректный формат домена!"
@@ -2589,8 +2676,7 @@ install_caddy_selfsteal() {
     local port="${SELF_STEAL_PORT:-${CFG_CADDY_PORT:-$DEFAULT_PORT}}"
     if [ "${NON_INTERACTIVE:-false}" != true ] && [ -z "${SELF_STEAL_PORT:-}" ]; then
         while true; do
-            read -p "  ${ORANGE}>${NC} Внутренний порт fallback SELF_STEAL_PORT [${DEFAULT_PORT}]: " -r port
-            port="${port:-$DEFAULT_PORT}"
+            prompt_input "Внутренний порт fallback SELF_STEAL_PORT [${DEFAULT_PORT}]" port "$DEFAULT_PORT" || return $?
             if [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] && [ "$port" -ne 443 ]; then
                 break
             fi
@@ -2602,22 +2688,19 @@ install_caddy_selfsteal() {
 
     # Выбор типа сертификата: 1 = HTTP-01 (стандарт), 2 = DNS-01 (Cloudflare API Token)
     local def_cert_choice="${CFG_CERT_TYPE:-1}"
-    if [[ "${CFG_XHTTP_CDN:-y}" =~ ^[Yy]$ ]] && [ -z "${CFG_CLOUDFLARE_TOKEN:-}" ] && [ "${CFG_CERT_TYPE:-1}" = "1" ]; then
-        def_cert_choice="2"
-    fi
     local cert_choice="$def_cert_choice"
     local cf_token="${CFG_CLOUDFLARE_TOKEN:-}"
     if [ "${NON_INTERACTIVE:-false}" != true ]; then
         echo -e "  ${WHITE}Способ выпуска SSL-сертификатов ACME:${NC}"
-        echo -e "    ${ORANGE}1)${NC} Обычный HTTP-01 challenge (требует серое облако на время выпуска и открытый :80)"
-        echo -e "    ${ORANGE}2)${NC} Cloudflare DNS-01 challenge ${GREEN}(рекомендуется для XHTTP за Cloudflare CDN / оранжевого облака)${NC}"
-        prompt_choice "Выберите способ [1-2, Enter=${def_cert_choice}]: " 2 cert_choice "$def_cert_choice"
+        echo -e "    ${ORANGE}1)${NC} Обычный HTTP-01 challenge (требует открытый порт :80)"
+        echo -e "    ${ORANGE}2)${NC} Cloudflare DNS-01 challenge ${GREEN}(закрывает порт 80, рекомендуемый способ)${NC}"
+        echo -e "    ${ORANGE}0)${NC} ${GRAPHITE}Назад${NC}"
+        prompt_choice "Выберите способ [1-2, 0=Назад, Enter=${def_cert_choice}]: " 2 cert_choice "$def_cert_choice" || return $?
     fi
     if [ "$cert_choice" = "2" ]; then
         if [ -z "$cf_token" ] && [ "${NON_INTERACTIVE:-false}" != true ]; then
             while [ -z "$cf_token" ]; do
-                read -s -p "  ${ORANGE}>${NC} Введите Cloudflare API Token (Zone:Read, DNS:Edit): " -r cf_token
-                echo
+                prompt_input "Введите Cloudflare API Token (Zone:Read, DNS:Edit)" cf_token "" "1" || return $?
                 cf_token=$(echo "$cf_token" | tr -d '\r\n ' | sed 's/[^a-zA-Z0-9_-]//g')
             done
         fi
@@ -2634,11 +2717,7 @@ install_caddy_selfsteal() {
     # Проверка DNS перед стартом Caddy (в интерактивном режиме)
     if [ "${NON_INTERACTIVE:-false}" != true ]; then
         validate_domain_dns "$SELF_STEAL_DOMAIN" "$NODE_IP" || true
-        if [[ "${CFG_XHTTP_CDN:-y}" =~ ^[Yy]$ ]]; then
-            validate_domain_dns_cdn "$XHTTP_STEAL_DOMAIN" "$NODE_IP" || true
-        else
-            validate_domain_dns "$XHTTP_STEAL_DOMAIN" "$NODE_IP" || true
-        fi
+        validate_domain_dns "$XHTTP_STEAL_DOMAIN" "$NODE_IP" || true
     fi
 
     # 1. Создание /opt/html/index.html и директории /opt/selfsteel
@@ -2659,7 +2738,6 @@ install_caddy_selfsteal() {
     cat > "$CADDY_DIR/.env" << EOF
 SELF_STEAL_DOMAIN=${SELF_STEAL_DOMAIN}
 XHTTP_STEAL_DOMAIN=${XHTTP_STEAL_DOMAIN}
-XHTTP_CDN=${CFG_XHTTP_CDN:-y}
 SELF_STEAL_PORT=${SELF_STEAL_PORT}
 VISION_INBOUND_PORT=${VISION_INBOUND_PORT}
 XHTTP_INBOUND_PORT=${XHTTP_INBOUND_PORT}
@@ -2960,8 +3038,9 @@ install_remnanode_manual() {
 
     if check_existing_remnanode && [ "${NON_INTERACTIVE:-false}" != true ]; then
         log_warning "RemnawaveNode уже установлен в $REMNANODE_DIR"
-        echo -e "    ${ORANGE}1)${NC} Пропустить   ${ORANGE}2)${NC} Перезаписать (с бэкапом)"
-        local rc; prompt_choice "Выбор [1-2]: " 2 rc "1"
+        echo -e "    ${ORANGE}1)${NC} Пропустить   ${ORANGE}2)${NC} Перезаписать (с бэкапом)   ${ORANGE}0)${NC} Назад"
+        local rc=""
+        prompt_choice "Выбор [1-2, 0=Назад, Enter=1]: " 2 rc "1" || return $?
         if [ "$rc" = "1" ]; then
             STATUS_REMNANODE="уже установлен"
             DETAIL_REMNANODE_PORT=$(get_saved_node_port)
@@ -2976,8 +3055,12 @@ install_remnanode_manual() {
     if [ "${NON_INTERACTIVE:-false}" = true ] && [ -n "$CFG_SECRET_KEY" ]; then
         SECRET_KEY_VALUE="$CFG_SECRET_KEY"
     else
-        echo -e "  ${ORANGE}[KEY] Вставьте SECRET_KEY из панели Remnawave (нажмите ENTER на пустой строке для завершения):${NC}"
+        echo -e "  ${ORANGE}[KEY] Вставьте SECRET_KEY из панели Remnawave (Enter на пустой строке = готово, 0/q = отмена):${NC}"
         while IFS= read -r line; do
+            if is_cancel_token "$line" "0" && [ -z "$SECRET_KEY_VALUE" ]; then
+                log_info "Отменено — возврат в предыдущее меню."
+                return "$RC_CANCEL"
+            fi
             if [ -z "$line" ]; then break; fi
             SECRET_KEY_VALUE="${SECRET_KEY_VALUE}${line}"
         done
@@ -2991,8 +3074,7 @@ install_remnanode_manual() {
     local NODE_PORT="${CFG_NODE_PORT:-3000}"
     if [ "${NON_INTERACTIVE:-false}" != true ]; then
         while true; do
-            read -p "  ${ORANGE}>${NC} Порт управления NODE_PORT [3000]: " -r NODE_PORT
-            NODE_PORT=${NODE_PORT:-3000}
+            prompt_input "Порт управления NODE_PORT [3000]" NODE_PORT "3000" || return $?
             if [[ "$NODE_PORT" =~ ^[0-9]+$ ]] && [ "$NODE_PORT" -ge 1 ] && [ "$NODE_PORT" -le 65535 ]; then
                 break
             fi
@@ -3004,8 +3086,7 @@ install_remnanode_manual() {
     if [ "${NON_INTERACTIVE:-false}" != true ] || [ -z "$PANEL_IP_VALUE" ]; then
         local current_pip; current_pip=$(get_saved_panel_ip)
         while [ -z "$PANEL_IP_VALUE" ]; do
-            read -p "  ${ORANGE}>${NC} Белый IP-адрес панели Remnawave (для ACL порта ${NODE_PORT})${current_pip:+ [Enter=$current_pip]}: " -r PANEL_IP_VALUE
-            PANEL_IP_VALUE="${PANEL_IP_VALUE:-$current_pip}"
+            prompt_input "Белый IP-адрес панели Remnawave (для ACL порта ${NODE_PORT})${current_pip:+ [Enter=$current_pip]}" PANEL_IP_VALUE "$current_pip" || return $?
             PANEL_IP_VALUE=$(echo "$PANEL_IP_VALUE" | tr -d '[:space:]')
             if ! validate_ip_or_cidr "$PANEL_IP_VALUE"; then
                 log_warning "Введите корректный IPv4-адрес панели!"
@@ -3276,10 +3357,12 @@ configure_warp_routing() {
         install_docker && check_docker_compose || return 1
     fi
 
-    local force_arg=""
+    local force_arg="" yn_rc=0
     if is_container_running "$WARP_CONTAINER_NAME" && [ "${NON_INTERACTIVE:-false}" != true ]; then
         log_info "Контейнер ${WARP_CONTAINER_NAME} уже запущен (127.0.0.1:${WARP_SOCKS_PORT:-$DEFAULT_WARP_SOCKS_PORT})."
-        if prompt_yn "Перерегистрировать и пересоздать контейнер Cloudflare WARP? (y/n): " "n"; then
+        prompt_yn "Перерегистрировать и пересоздать контейнер Cloudflare WARP? (y/n)" "n" || yn_rc=$?
+        [ "$yn_rc" -eq "$RC_CANCEL" ] && return "$RC_CANCEL"
+        if [ "$yn_rc" -eq 0 ]; then
             force_arg="--force"
         fi
     fi
@@ -3342,12 +3425,76 @@ remnawave_api_request() {
     fi
 }
 
+relay_autofill_from_panel() {
+    [ -n "${REMNAWAVE_API_URL:-}" ] && [ -n "${REMNAWAVE_API_TOKEN:-}" ] || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+
+    log_info "Запрос списка выходных нод из панели для автозаполнения каскада..."
+    local nodes_json profiles_json users_json
+    nodes_json=$(remnawave_api_request GET "/api/nodes" 2>/dev/null) || return 1
+    profiles_json=$(remnawave_api_request GET "/api/config-profiles" 2>/dev/null) || return 1
+    users_json=$(remnawave_api_request GET "/api/users?size=100" 2>/dev/null || echo '{"response":{"users":[]}}')
+
+    local candidates=()
+    local line
+    while IFS= read -r line; do
+        [ -n "$line" ] && candidates+=("$line")
+    done < <(jq -r --argjson p "$profiles_json" '
+        ($p.response.configProfiles // []) as $profs |
+        (.response // [])[] |
+        . as $n |
+        ($profs[] | select(.uuid == ($n.configProfile.activeConfigProfileUuid // ""))) as $pr |
+        ($pr.config.inbounds // [] | map(select(.protocol == "vless" and (.streamSettings.security // "") == "reality")) | .[0]) as $ib |
+        select($ib != null) |
+        [
+            $n.name,
+            $n.address,
+            ($ib.streamSettings.realitySettings.serverNames[0] // $n.address),
+            ($ib.streamSettings.realitySettings.privateKey // ""),
+            ($ib.streamSettings.realitySettings.shortIds[0] // "")
+        ] | join("|")
+    ' <<<"$nodes_json" 2>/dev/null)
+
+    [ "${#candidates[@]}" -gt 0 ] || return 1
+
+    echo -e "\n  ${WHITE}Найдены Reality-ноды в панели (выберите выходную ноду для каскада):${NC}"
+    local i=1 entry n_name n_addr n_sni n_priv n_sid
+    for entry in "${candidates[@]}"; do
+        IFS='|' read -r n_name n_addr n_sni n_priv n_sid <<<"$entry"
+        printf "    ${ORANGE}%2d)${NC} %-20s ${DIM}(%s | SNI: %s)${NC}\n" "$i" "$n_name" "$n_addr" "$n_sni"
+        i=$((i + 1))
+    done
+    printf "     ${ORANGE}0)${NC} ${GRAPHITE}Ввести параметры выходной ноды вручную${NC}\n"
+
+    local sel=""
+    prompt_choice "Выберите выходную ноду [1-${#candidates[@]}, 0=вручную]: " "${#candidates[@]}" sel || return 1
+    entry="${candidates[$((sel - 1))]}"
+    IFS='|' read -r n_name n_addr n_sni n_priv n_sid <<<"$entry"
+
+    local derived_pbk=""
+    if [ -n "$n_priv" ]; then
+        derived_pbk=$(x25519_pubkey "$n_priv" || true)
+    fi
+    local def_uuid=""
+    def_uuid=$(jq -r '(.response.users // [])[] | select((.username // "") | test("^bridge"; "i")) | .vlessUuid // empty' <<<"$users_json" 2>/dev/null | head -n1 || true)
+
+    RELAY_EXIT_ADDRESS="${RELAY_EXIT_ADDRESS:-$n_addr}"
+    RELAY_EXIT_SNI="${RELAY_EXIT_SNI:-$n_sni}"
+    RELAY_EXIT_PORT="${RELAY_EXIT_PORT:-443}"
+    [ -n "$derived_pbk" ] && RELAY_EXIT_PBK="${RELAY_EXIT_PBK:-$derived_pbk}"
+    [ -n "$n_sid" ] && RELAY_EXIT_SID="${RELAY_EXIT_SID:-$n_sid}"
+    [ -n "$def_uuid" ] && RELAY_EXIT_UUID="${RELAY_EXIT_UUID:-$def_uuid}"
+
+    log_success "Подставлены параметры '${n_name}': addr=${RELAY_EXIT_ADDRESS}, sni=${RELAY_EXIT_SNI}, pbk=${RELAY_EXIT_PBK:-?}, sid=${RELAY_EXIT_SID:-?}"
+    return 0
+}
+
 collect_api_inputs() {
     print_header "ПАРАМЕТРЫ АВТОМАТИЗАЦИИ REMNAWAVE API"
 
     if [ -z "$REMNAWAVE_API_URL" ]; then
         while [ -z "$REMNAWAVE_API_URL" ]; do
-            read -p "  ${ORANGE}>${NC} URL панели (REMNAWAVE_API_URL, напр. https://panel.example.com): " -r REMNAWAVE_API_URL
+            prompt_input "URL панели (REMNAWAVE_API_URL, напр. https://panel.example.com)" REMNAWAVE_API_URL || return $?
             REMNAWAVE_API_URL=$(echo "$REMNAWAVE_API_URL" | tr -d '[:space:]' | sed 's|/$||')
             if [[ ! "$REMNAWAVE_API_URL" =~ ^https?:// ]]; then
                 log_warning "URL должен начинаться с https:// или http://"
@@ -3358,8 +3505,7 @@ collect_api_inputs() {
 
     if [ -z "$REMNAWAVE_API_TOKEN" ]; then
         while [ -z "$REMNAWAVE_API_TOKEN" ]; do
-            read -s -p "  ${ORANGE}>${NC} API Bearer токен (REMNAWAVE_API_TOKEN): " -r REMNAWAVE_API_TOKEN
-            echo
+            prompt_input "API Bearer токен (REMNAWAVE_API_TOKEN)" REMNAWAVE_API_TOKEN "" "1" || return $?
             REMNAWAVE_API_TOKEN=$(echo "$REMNAWAVE_API_TOKEN" | tr -d '\r\n ')
         done
     fi
@@ -3367,18 +3513,16 @@ collect_api_inputs() {
     if [ -z "$NODE_NAME" ]; then
         local def_name
         def_name=$(hostname 2>/dev/null || echo "LissNode-01")
-        read -p "  ${ORANGE}>${NC} Имя новой ноды (NODE_NAME) [${def_name}]: " -r NODE_NAME
-        NODE_NAME="${NODE_NAME:-$def_name}"
+        prompt_input "Имя новой ноды (NODE_NAME) [${def_name}]" NODE_NAME "$def_name" || return $?
     fi
 
     if [ -z "$NODE_ADDRESS" ]; then
-        read -p "  ${ORANGE}>${NC} Внешний IP или домен ноды (NODE_ADDRESS) [${NODE_IP}]: " -r NODE_ADDRESS
-        NODE_ADDRESS="${NODE_ADDRESS:-$NODE_IP}"
+        prompt_input "Внешний IP или домен ноды (NODE_ADDRESS) [${NODE_IP}]" NODE_ADDRESS "$NODE_IP" || return $?
     fi
 
     if [ -z "$SELF_STEAL_DOMAIN" ]; then
         while [ -z "$SELF_STEAL_DOMAIN" ]; do
-            read -p "  ${ORANGE}>${NC} 1-й поддомен для VLESS Reality Vision (SELF_STEAL_DOMAIN): " -r SELF_STEAL_DOMAIN
+            prompt_input "1-й поддомен для VLESS Reality Vision (SELF_STEAL_DOMAIN)" SELF_STEAL_DOMAIN || return $?
             SELF_STEAL_DOMAIN=$(echo "$SELF_STEAL_DOMAIN" | tr -d '[:space:]' | sed 's|^https\?://||;s|/.*$||')
             if ! [[ "$SELF_STEAL_DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.[a-zA-Z]{2,}$ ]]; then
                 log_warning "Некорректный формат домена!"
@@ -3394,8 +3538,7 @@ collect_api_inputs() {
             XHTTP_STEAL_DOMAIN="$def_xhttp_dom"
         else
             while [ -z "${XHTTP_STEAL_DOMAIN:-}" ]; do
-                read -p "  ${ORANGE}>${NC} 2-й поддомен для VLESS XHTTP TLS (XHTTP_STEAL_DOMAIN) [${def_xhttp_dom}]: " -r XHTTP_STEAL_DOMAIN
-                XHTTP_STEAL_DOMAIN="${XHTTP_STEAL_DOMAIN:-$def_xhttp_dom}"
+                prompt_input "2-й поддомен для VLESS XHTTP Reality (XHTTP_STEAL_DOMAIN) [${def_xhttp_dom}]" XHTTP_STEAL_DOMAIN "$def_xhttp_dom" || return $?
                 XHTTP_STEAL_DOMAIN=$(echo "$XHTTP_STEAL_DOMAIN" | tr -d '[:space:]' | sed 's|^https\?://||;s|/.*$||')
                 if ! [[ "$XHTTP_STEAL_DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?\.[a-zA-Z]{2,}$ ]]; then
                     log_warning "Некорректный формат домена!"
@@ -3420,11 +3563,12 @@ collect_api_inputs() {
     if [ "${NON_INTERACTIVE:-false}" != true ]; then
         echo -e "  ${WHITE}Роль сервера в сети:${NC}"
         echo -e "    ${ORANGE}1)${NC} Выходная нода (Exit Node)      ${GRAPHITE}зарубежный сервер + WARP для Gemini/всех ИИ${NC}"
-        echo -e "    ${ORANGE}2)${NC} РФ-мост / Каскад (Relay Node)  ${GRAPHITE}вход в РФ -> Зарубежная нода (YouTube + .ru напрямую)${NC}"
+        echo -e "    ${ORANGE}2)${NC} РФ-мост / Каскад (Relay Node)  ${GRAPHITE}вход в РФ -> Зарубежная нода (.ru напрямую)${NC}"
+        echo -e "    ${ORANGE}0)${NC} ${GRAPHITE}Назад / Отмена${NC}"
         local def_role_num="1"
         [ "${CFG_NODE_ROLE:-exit}" = "relay" ] && def_role_num="2"
         local role_choice="$def_role_num"
-        prompt_choice "Выберите роль сервера [1-2, Enter=${def_role_num}]: " 2 role_choice "$def_role_num"
+        prompt_choice "Выберите роль сервера [1-2, 0=Назад, Enter=${def_role_num}]: " 2 role_choice "$def_role_num" || return $?
         if [ "$role_choice" = "2" ]; then
             CFG_NODE_ROLE="relay"
         else
@@ -3432,42 +3576,44 @@ collect_api_inputs() {
         fi
 
         local input_xpath=""
-        read -p "  ${ORANGE}>${NC} Путь XHTTP (XHTTP_PATH) [${XHTTP_PATH}]: " -r input_xpath
+        prompt_input "Путь XHTTP (XHTTP_PATH) [${XHTTP_PATH}]" input_xpath "$XHTTP_PATH" || return $?
         XHTTP_PATH="${input_xpath:-${XHTTP_PATH}}"
         if [[ "${XHTTP_PATH}" != /* ]]; then
             XHTTP_PATH="/${XHTTP_PATH}"
         fi
 
         if [ "$CFG_NODE_ROLE" = "relay" ]; then
-            CFG_XHTTP_CDN="n"
             CFG_ENABLE_WARP="n"
             echo -e "\n  ${ORANGE}${BOLD}Настройка каскада РФ-мост ──► Зарубежная нода (Exit Node):${NC}"
-            echo -e "  ${GRAPHITE}Подсказка: на зарубежной ноде параметры лежат в /var/lib/node-mgr/remnawave-api.env${NC}"
+            relay_autofill_from_panel || true
             while [ -z "${RELAY_EXIT_ADDRESS:-}" ]; do
-                read -p "  ${ORANGE}>${NC} Домен или IP зарубежной ноды (RELAY_EXIT_ADDRESS): " -r RELAY_EXIT_ADDRESS
+                prompt_input "Домен или IP зарубежной ноды (RELAY_EXIT_ADDRESS)" RELAY_EXIT_ADDRESS || return $?
                 RELAY_EXIT_ADDRESS=$(echo "$RELAY_EXIT_ADDRESS" | tr -d '[:space:]' | sed 's|^https\?://||;s|/.*$||')
             done
             if [ -z "${RELAY_EXIT_SNI:-}" ]; then
-                read -p "  ${ORANGE}>${NC} SNI / SELF_STEAL_DOMAIN зарубежной ноды [${RELAY_EXIT_ADDRESS}]: " -r RELAY_EXIT_SNI
-                RELAY_EXIT_SNI="${RELAY_EXIT_SNI:-$RELAY_EXIT_ADDRESS}"
+                prompt_input "SNI / SELF_STEAL_DOMAIN зарубежной ноды [${RELAY_EXIT_ADDRESS}]" RELAY_EXIT_SNI "$RELAY_EXIT_ADDRESS" || return $?
                 RELAY_EXIT_SNI=$(echo "$RELAY_EXIT_SNI" | tr -d '[:space:]')
             fi
-            read -p "  ${ORANGE}>${NC} Порт зарубежной ноды [${RELAY_EXIT_PORT:-443}]: " -r input_rport
+            local input_rport=""
+            prompt_input "Порт зарубежной ноды [${RELAY_EXIT_PORT:-443}]" input_rport "${RELAY_EXIT_PORT:-443}" || return $?
             RELAY_EXIT_PORT="${input_rport:-${RELAY_EXIT_PORT:-443}}"
             while [ -z "${RELAY_EXIT_UUID:-}" ]; do
-                read -p "  ${ORANGE}>${NC} UUID сервисного юзера (bridge-relay) в панели: " -r RELAY_EXIT_UUID
+                prompt_input "UUID сервисного юзера (bridge-relay) в панели" RELAY_EXIT_UUID || return $?
                 RELAY_EXIT_UUID=$(echo "$RELAY_EXIT_UUID" | tr -d '[:space:]')
             done
             while [ -z "${RELAY_EXIT_PBK:-}" ]; do
-                read -p "  ${ORANGE}>${NC} Reality Public Key зарубежной ноды (REALITY_PUBLIC_KEY): " -r RELAY_EXIT_PBK
+                prompt_input "Reality Public Key зарубежной ноды (REALITY_PUBLIC_KEY)" RELAY_EXIT_PBK || return $?
                 RELAY_EXIT_PBK=$(echo "$RELAY_EXIT_PBK" | tr -d '[:space:]')
             done
             while [ -z "${RELAY_EXIT_SID:-}" ]; do
-                read -p "  ${ORANGE}>${NC} Reality Short ID зарубежной ноды (REALITY_SHORT_ID): " -r RELAY_EXIT_SID
+                prompt_input "Reality Short ID зарубежной ноды (REALITY_SHORT_ID)" RELAY_EXIT_SID || return $?
                 RELAY_EXIT_SID=$(echo "$RELAY_EXIT_SID" | tr -d '[:space:]')
             done
 
-            if prompt_yn "Пускать YouTube напрямую (DIRECT) с РФ-моста (без рекламы)? (y/n): " "${CFG_RELAY_YOUTUBE_DIRECT:-y}"; then
+            local yn_rc=0
+            prompt_yn "Пускать YouTube напрямую (DIRECT) с РФ-моста? (рекомендуется n для YouTube через WARP без рекламы) (y/n)" "${CFG_RELAY_YOUTUBE_DIRECT:-n}" || yn_rc=$?
+            [ "$yn_rc" -eq "$RC_CANCEL" ] && return "$RC_CANCEL"
+            if [ "$yn_rc" -eq 0 ]; then
                 CFG_RELAY_YOUTUBE_DIRECT="y"
                 local yt_chk=""
                 yt_chk=$(curl -sS -I --tlsv1.3 --connect-timeout 4 --max-time 6 "https://www.youtube.com" 2>/dev/null | head -1 | tr -d '\r' || true)
@@ -3480,24 +3626,24 @@ collect_api_inputs() {
                 CFG_RELAY_YOUTUBE_DIRECT="n"
             fi
 
-            if prompt_yn "Пускать российские сайты (.ru/.рф) напрямую с РФ-моста (без DNS-утечек)? (y/n): " "${CFG_RELAY_RU_DIRECT:-y}"; then
+            yn_rc=0
+            prompt_yn "Пускать российские сайты (.ru/.рф) напрямую с РФ-моста (без DNS-утечек)? (y/n)" "${CFG_RELAY_RU_DIRECT:-y}" || yn_rc=$?
+            [ "$yn_rc" -eq "$RC_CANCEL" ] && return "$RC_CANCEL"
+            if [ "$yn_rc" -eq 0 ]; then
                 CFG_RELAY_RU_DIRECT="y"
             else
                 CFG_RELAY_RU_DIRECT="n"
             fi
-        else
-            if prompt_yn "Использовать Cloudflare CDN (оранжевое облако, packet-up) для XHTTP-резерва (y/n)? " "${CFG_XHTTP_CDN:-y}"; then
-                CFG_XHTTP_CDN="y"
-            else
-                CFG_XHTTP_CDN="n"
-            fi
         fi
 
         local input_htag=""
-        read -p "  ${ORANGE}>${NC} Тег хоста для автовыбора/балансера Remnawave (напр. AUTO или RU, Enter=без тега) [${CFG_HOST_TAG}]: " -r input_htag
-        CFG_HOST_TAG=$(echo "${input_htag:-${CFG_HOST_TAG}}" | tr -d '[:space:]')
+        prompt_input "Тег хоста для автовыбора/балансера (напр. AUTO, Enter=без тега) [${CFG_HOST_TAG}]" input_htag "${CFG_HOST_TAG:-}" || return $?
+        CFG_HOST_TAG=$(echo "${input_htag}" | tr -d '[:space:]')
         if [ -n "$CFG_HOST_TAG" ]; then
-            if prompt_yn "Скрыть хост из обычного списка (isHidden=true для injectHosts selectFrom=HIDDEN)? (y/n): " "${CFG_HOST_HIDDEN:-n}"; then
+            local yn_rc=0
+            prompt_yn "Скрыть хост из обычного списка (isHidden=true для injectHosts selectFrom=HIDDEN)? (y/n)" "${CFG_HOST_HIDDEN:-n}" || yn_rc=$?
+            [ "$yn_rc" -eq "$RC_CANCEL" ] && return "$RC_CANCEL"
+            if [ "$yn_rc" -eq 0 ]; then
                 CFG_HOST_HIDDEN="y"
             else
                 CFG_HOST_HIDDEN="n"
@@ -3509,6 +3655,7 @@ collect_api_inputs() {
         echo -e "    ${ORANGE}2)${NC} chrome     ${GRAPHITE}(классический отпечаток Chrome — максимальная совместимость)${NC}"
         echo -e "    ${ORANGE}3)${NC} firefox    ${GRAPHITE}(браузерный профиль Firefox)${NC}"
         echo -e "    ${ORANGE}4)${NC} ios        ${GRAPHITE}(мобильный профиль Safari/iOS)${NC}"
+        echo -e "    ${ORANGE}0)${NC} ${GRAPHITE}Назад / Отмена${NC}"
         local def_fp_num="1"
         case "${CFG_FINGERPRINT:-randomized}" in
             chrome) def_fp_num="2" ;;
@@ -3517,7 +3664,7 @@ collect_api_inputs() {
             *) def_fp_num="1" ;;
         esac
         local fp_choice="$def_fp_num"
-        prompt_choice "Выберите uTLS fingerprint [1-4, Enter=${def_fp_num}]: " 4 fp_choice "$def_fp_num"
+        prompt_choice "Выберите uTLS fingerprint [1-4, 0=Назад, Enter=${def_fp_num}]: " 4 fp_choice "$def_fp_num" || return $?
         case "$fp_choice" in
             2) CFG_FINGERPRINT="chrome" ;;
             3) CFG_FINGERPRINT="firefox" ;;
@@ -3526,7 +3673,10 @@ collect_api_inputs() {
         esac
 
         if [ "$CFG_NODE_ROLE" != "relay" ]; then
-            if prompt_yn "Маршрутизировать Gemini и все ИИ (OpenAI/Claude/Perplexity/Grok) через WARP (y/n)? " "${CFG_ENABLE_WARP:-y}"; then
+            local yn_rc=0
+            prompt_yn "Маршрутизировать Gemini и все ИИ (OpenAI/Claude/Perplexity/Grok) через WARP (y/n)?" "${CFG_ENABLE_WARP:-y}" || yn_rc=$?
+            [ "$yn_rc" -eq "$RC_CANCEL" ] && return "$RC_CANCEL"
+            if [ "$yn_rc" -eq 0 ]; then
                 CFG_ENABLE_WARP="y"
             else
                 CFG_ENABLE_WARP="n"
@@ -3554,7 +3704,7 @@ collect_api_inputs() {
             log_info "IP панели определен автоматически: ${ORANGE}${CFG_PANEL_IP}${NC}"
         elif [ "${NON_INTERACTIVE:-false}" != true ]; then
             while [ -z "$CFG_PANEL_IP" ]; do
-                read -p "  ${ORANGE}>${NC} Белый IP-адрес панели для UFW ACL: " -r CFG_PANEL_IP
+                prompt_input "Белый IP-адрес панели для UFW ACL" CFG_PANEL_IP || return $?
                 if ! validate_ip_or_cidr "$CFG_PANEL_IP"; then CFG_PANEL_IP=""; fi
             done
             DETAIL_PANEL_IP="$CFG_PANEL_IP"
@@ -3563,7 +3713,7 @@ collect_api_inputs() {
 }
 
 automate_remnawave_api() {
-    print_header "АВТОМАТИЧЕСКАЯ РЕГИСТРАЦИЯ В REMNAWAVE API (L4: REALITY + XHTTP TLS + WARP)"
+    print_header "АВТОМАТИЧЕСКАЯ РЕГИСТРАЦИЯ В REMNAWAVE API (L4: REALITY VISION + XHTTP REALITY + WARP)"
 
     local xhttp_dom="${XHTTP_STEAL_DOMAIN:-$(suggest_xhttp_domain "$SELF_STEAL_DOMAIN")}"
     local xhttp_path="${XHTTP_PATH:-}"
@@ -3578,11 +3728,7 @@ automate_remnawave_api() {
     XHTTP_PATH="$xhttp_path"
     local vision_port="${VISION_INBOUND_PORT:-$DEFAULT_VISION_PORT}"
     local xhttp_port="${XHTTP_INBOUND_PORT:-$DEFAULT_XHTTP_PORT}"
-    local host_fp="${CFG_FINGERPRINT:-randomized}"
-    local xhttp_cdn=false
-    if [[ "${CFG_XHTTP_CDN:-y}" =~ ^[Yy]$ ]] && [ "${CFG_NODE_ROLE:-exit}" != "relay" ]; then
-        xhttp_cdn=true
-    fi
+    local host_fp="${CFG_FINGERPRINT:-chrome}"
     local is_relay=false r_yt_direct=false r_ru_direct=false
     local r_addr="${RELAY_EXIT_ADDRESS:-}" r_sni="${RELAY_EXIT_SNI:-${RELAY_EXIT_ADDRESS:-}}"
     local r_port="${RELAY_EXIT_PORT:-443}" r_uuid="${RELAY_EXIT_UUID:-}"
@@ -3635,11 +3781,11 @@ automate_remnawave_api() {
     if [ "$is_relay" = true ]; then
         log_info "Шаг 1/3: Синхронизация Config Profile РФ-моста '${profile_name}' (-> ${r_addr}:${r_port}, YouTube DIRECT=${r_yt_direct}, RU DIRECT=${r_ru_direct})..."
     else
-        log_info "Шаг 1/3: Синхронизация Config Profile '${profile_name}' (Vision :${vision_port} + XHTTP TLS :${xhttp_port}${warp_active:+ + WARP SOCKS5 :${warp_port}})..."
+        log_info "Шаг 1/3: Синхронизация Config Profile '${profile_name}' (Vision :${vision_port} + XHTTP Reality :${xhttp_port}${warp_active:+ + WARP SOCKS5 :${warp_port}})..."
     fi
     local profile_payload profile_resp="" profile_uuid="" vision_inbound_uuid="" xhttp_inbound_uuid=""
 
-    # Формируем JSON для Exit Node (с WARP SOCKS5 для всех ИИ) или Relay Node (РФ-мост -> TO_FOREIGN + YouTube/.ru DIRECT)
+    # Формируем JSON для Exit Node (с WARP SOCKS5 для всех ИИ) или Relay Node (РФ-мост -> TO_FOREIGN + .ru DIRECT)
     profile_payload=$(jq -n \
         --arg name "$profile_name" \
         --arg v_tag "$vision_tag" \
@@ -3649,9 +3795,6 @@ automate_remnawave_api() {
         --arg v_dom "$SELF_STEAL_DOMAIN" \
         --arg x_dom "$xhttp_dom" \
         --arg x_path "$xhttp_path" \
-        --argjson x_cdn "$xhttp_cdn" \
-        --arg x_cert "$xhttp_cert_file" \
-        --arg x_key "$xhttp_key_file" \
         --arg dest "127.0.0.1:${SELF_STEAL_PORT}" \
         --arg pk "$priv_key" \
         --arg sid "$short_id" \
@@ -3689,11 +3832,16 @@ automate_remnawave_api() {
                         settings: {
                             decryption: "none"
                         },
-                        sniffing: {
+                        sniffing: (if $is_relay then {
                             enabled: true,
                             routeOnly: true,
                             destOverride: ["http", "tls", "quic"]
-                        },
+                        } else {
+                            enabled: true,
+                            routeOnly: false,
+                            destOverride: ["http", "tls", "quic"],
+                            domainsExcluded: ["courier.push.apple.com"]
+                        } end),
                         streamSettings: {
                             network: "raw",
                             security: "reality",
@@ -3719,12 +3867,17 @@ automate_remnawave_api() {
                         settings: {
                             decryption: "none"
                         },
-                        sniffing: {
+                        sniffing: (if $is_relay then {
                             enabled: true,
                             routeOnly: true,
                             destOverride: ["http", "tls", "quic"]
-                        },
-                        streamSettings: (if $is_relay then {
+                        } else {
+                            enabled: true,
+                            routeOnly: false,
+                            destOverride: ["http", "tls", "quic"],
+                            domainsExcluded: ["courier.push.apple.com"]
+                        } end),
+                        streamSettings: {
                             network: "xhttp",
                             security: "reality",
                             xhttpSettings: {
@@ -3749,34 +3902,7 @@ automate_remnawave_api() {
                                 privateKey: $pk,
                                 shortIds: [$sid]
                             }
-                        } else {
-                            network: "xhttp",
-                            security: "tls",
-                            xhttpSettings: {
-                                host: $x_dom,
-                                path: $x_path,
-                                mode: (if $x_cdn then "packet-up" else "auto" end),
-                                extra: (if $x_cdn then {
-                                    xPaddingBytes: "100-1000",
-                                    scMaxEachPostBytes: 1000000,
-                                    scMinPostsIntervalMs: 30
-                                } else {
-                                    xPaddingBytes: "100-1000"
-                                } end)
-                            },
-                            tlsSettings: {
-                                serverName: $x_dom,
-                                rejectUnknownSni: true,
-                                alpn: ["h2", "http/1.1"],
-                                minVersion: "1.2",
-                                certificates: [
-                                    {
-                                        certificateFile: $x_cert,
-                                        keyFile: $x_key
-                                    }
-                                ]
-                            }
-                        } end)
+                        }
                     }
                 ],
                 outbounds: (
@@ -3814,7 +3940,10 @@ automate_remnawave_api() {
                     ] else [] end) + [
                         {
                             tag: "DIRECT",
-                            protocol: "freedom"
+                            protocol: "freedom",
+                            settings: {
+                                domainStrategy: "UseIPv4"
+                            }
                         },
                         {
                             tag: "BLOCK",
@@ -3841,6 +3970,11 @@ automate_remnawave_api() {
                         [
                             {
                                 protocol: ["bittorrent"],
+                                outboundTag: "BLOCK"
+                            },
+                            {
+                                network: "udp",
+                                port: "443",
                                 outboundTag: "BLOCK"
                             },
                             {
@@ -3895,12 +4029,8 @@ automate_remnawave_api() {
                                     "domain:googlevideo.com",
                                     "domain:ytimg.com",
                                     "domain:ggpht.com",
-                                    "domain:youtubei.googleapis.com"
-                                ],
-                                outboundTag: "DIRECT"
-                            },
-                            {
-                                domain: [
+                                    "domain:youtubei.googleapis.com",
+                                    "domain:youtube-nocookie.com",
                                     "geosite:google",
                                     "geosite:google-gemini",
                                     "geosite:openai",
@@ -4219,8 +4349,6 @@ automate_remnawave_api() {
         local xhttp_remark="${NODE_NAME} [XHTTP]"
         if [ "$is_relay" = true ]; then
             xhttp_remark="${NODE_NAME} [RU-XHTTP]"
-        elif [ "$xhttp_cdn" = true ]; then
-            xhttp_remark="${NODE_NAME} [XHTTP CDN]"
         fi
         xhttp_host_payload=$(jq -n \
             --arg remark "$xhttp_remark" \
@@ -4231,7 +4359,6 @@ automate_remnawave_api() {
             --arg fp "$host_fp" \
             --arg h_tag "$host_tag" \
             --argjson h_hidden "$host_hidden" \
-            --argjson is_relay "$is_relay" \
             --arg p_uuid "$profile_uuid" \
             --arg i_uuid "$xhttp_inbound_uuid" \
             --arg n_uuid "$node_uuid" \
@@ -4242,7 +4369,7 @@ automate_remnawave_api() {
                 sni: $sni,
                 host: $host_hdr,
                 path: $path,
-                securityLayer: (if $is_relay then "DEFAULT" else "TLS" end),
+                securityLayer: "DEFAULT",
                 fingerprint: $fp,
                 isHidden: $h_hidden,
                 nodes: (if $n_uuid != "" then [$n_uuid] else [] end),
@@ -4250,12 +4377,11 @@ automate_remnawave_api() {
                     configProfileUuid: $p_uuid,
                     configProfileInboundUuid: $i_uuid
                 }
-            } + (if ($is_relay | not) then {alpn: "h2,http/1.1"} else {} end)
-              + (if $h_tag != "" then {tags: [$h_tag]} else {} end))')
+            } + (if $h_tag != "" then {tags: [$h_tag]} else {} end))')
 
         if xhost_resp=$(remnawave_api_request "POST" "/api/hosts" "$xhttp_host_payload" 2>/dev/null) \
            || xhost_resp=$(remnawave_api_request "POST" "/api/hosts" "$(echo "$xhttp_host_payload" | jq --arg t "$host_tag" 'del(.tags) + (if $t != "" then {tag: $t} else {} end)')" 2>/dev/null) \
-           || xhost_resp=$(remnawave_api_request "POST" "/api/hosts" "$(echo "$xhttp_host_payload" | jq 'del(.nodes, .alpn, .tags, .isHidden)')" 2>/dev/null); then
+           || xhost_resp=$(remnawave_api_request "POST" "/api/hosts" "$(echo "$xhttp_host_payload" | jq 'del(.nodes, .tags, .isHidden)')" 2>/dev/null); then
             xhost_uuid=$(echo "$xhost_resp" | jq -r '.response.uuid // .data.uuid // .uuid // empty')
             DETAIL_XHTTP_HOST_UUID="$xhost_uuid"
             log_success "Хост ${xhttp_remark} создан: UUID=${xhost_uuid} (${xhttp_dom}:443, path=${xhttp_path}, fp=${host_fp}${host_tag:+, tag=${host_tag}})"
@@ -4289,7 +4415,6 @@ RELAY_EXIT_PBK="${r_pbk}"
 RELAY_EXIT_SID="${r_sid}"
 CFG_RELAY_YOUTUBE_DIRECT="$([ "$r_yt_direct" = true ] && echo "y" || echo "n")"
 CFG_RELAY_RU_DIRECT="$([ "$r_ru_direct" = true ] && echo "y" || echo "n")"
-CFG_XHTTP_CDN="$([ "$xhttp_cdn" = true ] && echo "y" || echo "n")"
 CFG_FINGERPRINT="${host_fp}"
 XHTTP_CERT_FILE="${xhttp_cert_file}"
 XHTTP_KEY_FILE="${xhttp_key_file}"
@@ -4322,8 +4447,10 @@ change_template() {
 setup_ufw() {
     print_header "НАСТРОЙКА UFW FIREWALL (STRICT PANEL ACL)"
 
-    if ! prompt_yn "Настроить межсетевой экран UFW? (y/n): " "y" "$CFG_SETUP_UFW"; then
-        return 0
+    local yn_rc=0
+    prompt_yn "Настроить межсетевой экран UFW? (y/n)" "y" "$CFG_SETUP_UFW" || yn_rc=$?
+    if [ "$yn_rc" -ne 0 ]; then
+        return "$yn_rc"
     fi
 
     if ! command -v ufw >/dev/null 2>&1; then
@@ -4342,7 +4469,7 @@ setup_ufw() {
             STATUS_UFW="ошибка"
             return 1
         fi
-        read -p "  ${ORANGE}>${NC} Введите IP-адрес панели Remnawave (для доступа к порту ${node_port}): " -r panel_ip
+        prompt_input "Введите IP-адрес панели Remnawave (для доступа к порту ${node_port})" panel_ip || return $?
         panel_ip=$(echo "$panel_ip" | tr -d '[:space:]')
         if ! validate_ip_or_cidr "$panel_ip"; then
             log_warning "Введите корректный IPv4-адрес панели!"
@@ -4420,8 +4547,7 @@ change_ssh_port() {
         fi
         local suggested_port=$(( 49200 + (RANDOM % 14000) ))
         while [ -z "$new_port" ]; do
-            read -p "  ${ORANGE}>${NC} Новый SSH-порт [1025-65535, Enter=${suggested_port}]: " -r new_port
-            new_port="${new_port:-$suggested_port}"
+            prompt_input "Новый SSH-порт [1025-65535, Enter=${suggested_port}]" new_port "$suggested_port" || return $?
             if ! [[ "$new_port" =~ ^[0-9]+$ ]] || [ "$new_port" -lt 1025 ] || [ "$new_port" -gt 65535 ]; then
                 log_warning "Укажите число от 1025 до 65535."
                 new_port=""
@@ -4530,7 +4656,9 @@ EOF
     echo
 
     if [ "${NON_INTERACTIVE:-false}" != true ] && command -v ufw >/dev/null 2>&1; then
-        if prompt_yn "Вход по порту ${new_port} проверен во втором окне? Закрыть старый порт ${cur_port}/tcp в UFW? (y/n): " "n"; then
+        local yn_rc=0
+        prompt_yn "Вход по порту ${new_port} проверен во втором окне? Закрыть старый порт ${cur_port}/tcp в UFW? (y/n)" "n" || yn_rc=$?
+        if [ "$yn_rc" -eq 0 ]; then
             ufw delete allow "${cur_port}/tcp" >/dev/null 2>&1 || true
             ufw delete allow "${cur_port}" >/dev/null 2>&1 || true
             log_success "Старый SSH-порт ${cur_port}/tcp закрыт в UFW (активен только ${new_port}/tcp)"
@@ -4541,11 +4669,528 @@ EOF
     _log_fix "SSH port changed ${cur_port} -> ${new_port}"
 }
 
-install_fail2ban() {
-    print_header "УСТАНОВКА И НАСТРОЙКА FAIL2BAN (SYSTEMD + UFW + PORTSCAN)"
+# ═══════════════════════════════════════════════════════════════════
+#  NFTABLES ЩИТ (ANTISCANNER + SKIPA + DOCKER_GUARD + STEALTH ICMP)
+# ═══════════════════════════════════════════════════════════════════
+detect_ssh_client_ip() {
+    local ip=""
+    if [ -n "${SSH_CLIENT:-}" ]; then
+        ip="${SSH_CLIENT%% *}"
+    elif [ -n "${SSH_CONNECTION:-}" ]; then
+        ip="${SSH_CONNECTION%% *}"
+    fi
+    ip="${ip#::ffff:}"
+    echo "$ip"
+}
 
-    if ! prompt_yn "Настроить и запустить службу Fail2ban? (y/n): " "y" "$CFG_INSTALL_FAIL2BAN"; then
+update_scanner_blocklists() {
+    _init_env
+    local quiet="${1:-}"
+    mkdir -p "$SHIELD_DIR"
+    local raw_file tmp4 tmp6
+    raw_file=$(create_temp_file)
+    tmp4="$SHIELD_DIR/block4.list.tmp"
+    tmp6="$SHIELD_DIR/block6.list.tmp"
+    : > "$raw_file"
+
+    local name url fetched=0
+    for name in ${CFG_BLOCKLISTS:-antiscanner skipa}; do
+        local var_name="BLOCKLIST_URL_${name}"
+        url="${!var_name:-}"
+        if [ -z "$url" ]; then
+            [ "$quiet" = "--quiet" ] || log_warning "Блок-лист '${name}': URL не задан"
+            continue
+        fi
+        local part
+        part=$(create_temp_file)
+        if curl -fsSL --connect-timeout 10 --max-time 30 "$url" -o "$part" 2>/dev/null && [ -s "$part" ]; then
+            cat "$part" >> "$raw_file"
+            echo "" >> "$raw_file"
+            fetched=$((fetched + 1))
+            [ "$quiet" = "--quiet" ] || log_success "Скачан блок-лист '${name}' ($(wc -l < "$part" | tr -d ' ') строк)"
+        else
+            [ "$quiet" = "--quiet" ] || log_warning "Не удалось скачать блок-лист '${name}'"
+        fi
+    done
+
+    if [ "$fetched" -eq 0 ] && [ -f "$SHIELD_DIR/block4.list" ]; then
+        [ "$quiet" = "--quiet" ] || log_warning "Используем кэшированные локальные списки блок-листа"
         return 0
+    fi
+
+    local panel_ip ssh_ip
+    panel_ip=$(get_saved_panel_ip)
+    ssh_ip=$(detect_ssh_client_ip)
+    local safe_ips="${NODE_IP:-} ${panel_ip:-} ${ssh_ip:-} ${CFG_TRUSTED_IPS:-}"
+
+    python3 - "$raw_file" "$tmp4" "$tmp6" "$safe_ips" << 'PYEOF'
+import ipaddress, re, sys
+
+raw_path, out4_path, out6_path, safe_raw = sys.argv[1:5]
+safe_nets = []
+for tok in re.split(r'[\s,;]+', safe_raw.strip()):
+    if not tok:
+        continue
+    try:
+        safe_nets.append(ipaddress.ip_network(tok, strict=False))
+    except ValueError:
+        pass
+
+private_v4 = [
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("224.0.0.0/3"),
+]
+
+v4_list, v6_list = [], []
+dropped_wide = 0
+
+with open(raw_path, "r", encoding="utf-8", errors="replace") as f:
+    for line in f:
+        line = re.sub(r'[#;].*$', '', line).strip()
+        if not line:
+            continue
+        tok = line.split()[0]
+        try:
+            net = ipaddress.ip_network(tok, strict=False)
+        except ValueError:
+            continue
+        if net.version == 4:
+            if net.prefixlen < 16:
+                dropped_wide += 1
+                continue
+            if any(net.overlaps(p) for p in private_v4):
+                continue
+            if any(net.overlaps(s) for s in safe_nets if s.version == 4):
+                continue
+            v4_list.append(net)
+        else:
+            if net.prefixlen < 32:
+                dropped_wide += 1
+                continue
+            if net.is_loopback or net.is_link_local or net.is_multicast or net.is_private:
+                continue
+            if any(net.overlaps(s) for s in safe_nets if s.version == 6):
+                continue
+            v6_list.append(net)
+
+v4_merged = list(ipaddress.collapse_addresses(v4_list))
+v6_merged = list(ipaddress.collapse_addresses(v6_list))
+
+with open(out4_path, "w") as f4:
+    for n in v4_merged:
+        f4.write(str(n) + "\n")
+with open(out6_path, "w") as f6:
+    for n in v6_merged:
+        f6.write(str(n) + "\n")
+
+print(f"MERGED_V4={len(v4_merged)} MERGED_V6={len(v6_merged)} DROPPED_WIDE={dropped_wide}")
+PYEOF
+
+    mv -f "$tmp4" "$SHIELD_DIR/block4.list"
+    mv -f "$tmp6" "$SHIELD_DIR/block6.list"
+    local c4 c6
+    c4=$(wc -l < "$SHIELD_DIR/block4.list" 2>/dev/null | tr -d ' ' || echo 0)
+    c6=$(wc -l < "$SHIELD_DIR/block6.list" 2>/dev/null | tr -d ' ' || echo 0)
+    [ "$quiet" = "--quiet" ] || log_success "Блок-листы готовы: ${c4} IPv4 + ${c6} IPv6 сетей (префиксы шире /16 отброшены)"
+
+    if command -v nft >/dev/null 2>&1 && nft list table inet "$SHIELD_NFT_TABLE" >/dev/null 2>&1; then
+        render_shield_nft
+        if nft -c -f "$SHIELD_DIR/liss_shield.nft" >/dev/null 2>&1; then
+            nft -f "$SHIELD_DIR/liss_shield.nft" >/dev/null 2>&1 || true
+            [ "$quiet" = "--quiet" ] || log_success "Таблица inet ${SHIELD_NFT_TABLE} перезагружена с актуальными блок-листами"
+        fi
+    fi
+}
+
+render_shield_nft() {
+    mkdir -p "$SHIELD_DIR"
+    local wan ssh_port node_port panel_ip ssh_ip saved_ct
+    wan=$(detect_default_iface)
+    ssh_port=$(detect_ssh_port)
+    node_port=$(get_saved_node_port)
+    panel_ip=$(get_saved_panel_ip)
+    ssh_ip=$(detect_ssh_client_ip)
+    saved_ct=$(get_saved_cert_type)
+
+    local trusted4_elems="127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10"
+    local trusted6_elems="::1, fc00::/7, fe80::/10"
+    local t_ip
+    for t_ip in ${panel_ip:-} ${ssh_ip:-} ${CFG_TRUSTED_IPS:-}; do
+        t_ip=$(echo "$t_ip" | tr -d ',')
+        [ -n "$t_ip" ] || continue
+        if [[ "$t_ip" == *:* ]]; then
+            trusted6_elems="${trusted6_elems}, ${t_ip}"
+        elif validate_ip_or_cidr "$t_ip"; then
+            trusted4_elems="${trusted4_elems}, ${t_ip}"
+        fi
+    done
+
+    local panel4_block="" panel6_block=""
+    if [ -n "$panel_ip" ]; then
+        if [[ "$panel_ip" == *:* ]]; then
+            panel6_block="elements = { ${panel_ip} }"
+        else
+            panel4_block="elements = { ${panel_ip} }"
+        fi
+    fi
+
+    local ssh_ports_csv="22, ${ssh_port}"
+    [ "$ssh_port" = "22" ] && ssh_ports_csv="22"
+    local pub_tcp_elems="${ssh_ports_csv}, 443"
+    [ "$saved_ct" != "2" ] && pub_tcp_elems="${pub_tcp_elems}, 80"
+    local pub_udp_elems="443"
+    local xray_tcp_elems="443" xray_udp_elems="443"
+
+    local b4_elems="" b6_elems=""
+    if [ -s "$SHIELD_DIR/block4.list" ]; then
+        b4_elems=$(paste -sd',' "$SHIELD_DIR/block4.list" | sed 's/,/, /g')
+    fi
+    if [ -s "$SHIELD_DIR/block6.list" ]; then
+        b6_elems=$(paste -sd',' "$SHIELD_DIR/block6.list" | sed 's/,/, /g')
+    fi
+
+    cat > "$SHIELD_DIR/liss_shield.nft" << EOF
+#!/usr/sbin/nft -f
+# Generated by node-mgr v${SCRIPT_VERSION} (Shield module)
+table inet ${SHIELD_NFT_TABLE}
+delete table inet ${SHIELD_NFT_TABLE}
+
+table inet ${SHIELD_NFT_TABLE} {
+    set trusted4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = { ${trusted4_elems} }
+    }
+    set trusted6 {
+        type ipv6_addr
+        flags interval
+        auto-merge
+        elements = { ${trusted6_elems} }
+    }
+    set panel4 {
+        type ipv4_addr
+        flags interval
+        ${panel4_block}
+    }
+    set panel6 {
+        type ipv6_addr
+        flags interval
+        ${panel6_block}
+    }
+    set block4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        $([ -n "$b4_elems" ] && echo "elements = { ${b4_elems} }")
+    }
+    set block6 {
+        type ipv6_addr
+        flags interval
+        auto-merge
+        $([ -n "$b6_elems" ] && echo "elements = { ${b6_elems} }")
+    }
+    set banned4 {
+        type ipv4_addr
+        flags timeout
+    }
+    set banned6 {
+        type ipv6_addr
+        flags timeout
+    }
+    set xray_tcp {
+        type inet_service
+        elements = { ${xray_tcp_elems} }
+    }
+    set xray_udp {
+        type inet_service
+        elements = { ${xray_udp_elems} }
+    }
+    set node_api {
+        type inet_service
+        elements = { ${node_port} }
+    }
+    set pub_tcp {
+        type inet_service
+        elements = { ${pub_tcp_elems} }
+    }
+    set pub_udp {
+        type inet_service
+        elements = { ${pub_udp_elems} }
+    }
+
+    chain input {
+        type filter hook input priority filter - 10; policy accept;
+
+        iif "lo" accept
+        iifname "wt0" accept
+        ip saddr @trusted4 accept
+        ip6 saddr @trusted6 accept
+
+        # Известные сети сканеров (antiscanner / skipa) — отсев до TLS-хендшейка
+        ip saddr @block4 drop
+        ip6 saddr @block6 drop
+
+EOF
+
+    if [ "${CFG_BAN_SCOPE:-except-xray}" != "all" ]; then
+        cat >> "$SHIELD_DIR/liss_shield.nft" << 'EOF'
+        # CGNAT-безопасный бан: не трогает порты Xray (:443), закрывает SSH/API/прочее
+        ip saddr @banned4 tcp dport @xray_tcp accept
+        ip saddr @banned4 udp dport @xray_udp accept
+        ip6 saddr @banned6 tcp dport @xray_tcp accept
+        ip6 saddr @banned6 udp dport @xray_udp accept
+EOF
+    fi
+
+    cat >> "$SHIELD_DIR/liss_shield.nft" << EOF
+        ip saddr @banned4 drop
+        ip6 saddr @banned6 drop
+
+        ct state established,related accept
+        ct state invalid drop
+
+        # API ноды (NODE_PORT=${node_port}) — только с внутренних интерфейсов или IP панели
+        $([ -n "$wan" ] && echo "iifname != \"${wan}\" tcp dport @node_api accept")
+        tcp dport @node_api ip saddr @panel4 accept
+        tcp dport @node_api ip6 saddr @panel6 accept
+        tcp dport @node_api limit rate 15/minute log prefix "liss-drop: " level info
+        tcp dport @node_api drop
+EOF
+
+    if [[ "${CFG_STEALTH_ICMP:-y}" =~ ^[Yy]$ ]]; then
+        cat >> "$SHIELD_DIR/liss_shield.nft" << 'EOF'
+
+        # Скрытие от ping-сканеров (STEALTH_ICMP=y)
+        icmp type echo-request drop
+        icmpv6 type echo-request drop
+EOF
+    fi
+
+    cat >> "$SHIELD_DIR/liss_shield.nft" << 'EOF'
+    }
+
+    chain forward {
+        type filter hook forward priority filter - 10; policy accept;
+        ip saddr @banned4 drop
+        ip6 saddr @banned6 drop
+        ip saddr @block4 drop
+        ip6 saddr @block6 drop
+EOF
+
+    if [[ "${CFG_DOCKER_GUARD:-y}" =~ ^[Yy]$ ]] && [ -n "$wan" ]; then
+        cat >> "$SHIELD_DIR/liss_shield.nft" << EOF
+
+        # Защита от обхода UFW Докером (DOCKER_GUARD=y)
+        iifname "${wan}" ct state new ct status dnat meta l4proto tcp ct original proto-dst @pub_tcp accept
+        iifname "${wan}" ct state new ct status dnat meta l4proto udp ct original proto-dst @pub_udp accept
+        iifname "${wan}" ct state new ct status dnat limit rate 15/minute log prefix "liss-drop: " level info
+        iifname "${wan}" ct state new ct status dnat drop
+EOF
+    fi
+
+    cat >> "$SHIELD_DIR/liss_shield.nft" << 'EOF'
+    }
+}
+EOF
+    chmod 644 "$SHIELD_DIR/liss_shield.nft"
+}
+
+apply_nft_shield() {
+    _init_env
+    print_header "ПРИМЕНЕНИЕ NFTABLES ЩИТА (ANTISCANNER + DOCKER_GUARD + STEALTH ICMP)"
+
+    if ! command -v nft >/dev/null 2>&1; then
+        install_package nftables || { log_error "Не удалось установить nftables"; return 1; }
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        install_package python3 || true
+    fi
+
+    save_shield_conf
+    if [ ! -s "$SHIELD_DIR/block4.list" ]; then
+        update_scanner_blocklists || true
+    fi
+
+    nft list table inet "$SHIELD_NFT_TABLE" > "$SHIELD_DIR/prev.nft" 2>/dev/null || rm -f "$SHIELD_DIR/prev.nft"
+    render_shield_nft
+
+    local nft_err=""
+    if ! nft_err=$(nft -c -f "$SHIELD_DIR/liss_shield.nft" 2>&1); then
+        log_error "Ошибка синтаксиса nftables:"
+        echo "$nft_err" | sed 's/^/    /' >&2
+        return 1
+    fi
+
+    local rollback_active=false
+    if [ "${NON_INTERACTIVE:-false}" != true ] && command -v systemd-run >/dev/null 2>&1; then
+        systemctl stop liss-nft-rollback.timer liss-nft-rollback.service 2>/dev/null || true
+        systemd-run --on-active=60 --unit=liss-nft-rollback /usr/sbin/nft delete table inet "$SHIELD_NFT_TABLE" >/dev/null 2>&1 && rollback_active=true
+    fi
+
+    if ! nft -f "$SHIELD_DIR/liss_shield.nft"; then
+        log_error "Не удалось загрузить таблицу inet ${SHIELD_NFT_TABLE}!"
+        [ "$rollback_active" = true ] && systemctl stop liss-nft-rollback.timer liss-nft-rollback.service 2>/dev/null || true
+        return 1
+    fi
+
+    if [ "$rollback_active" = true ]; then
+        echo
+        log_warning "Правила nftables применены с авто-откатом через 60 секунд!"
+        local confirm_ok=""
+        if read -t 55 -p "  ${ORANGE}>${NC} Подтвердите, что SSH работает [Enter=подтвердить, 0/q=откатить]: " -r confirm_ok; then
+            if is_cancel_token "$confirm_ok" "0"; then
+                nft delete table inet "$SHIELD_NFT_TABLE" 2>/dev/null || true
+                systemctl stop liss-nft-rollback.timer liss-nft-rollback.service 2>/dev/null || true
+                log_info "Щит откачен по выбору пользователя."
+                return "$RC_CANCEL"
+            fi
+            systemctl stop liss-nft-rollback.timer liss-nft-rollback.service 2>/dev/null || true
+        else
+            echo
+            log_error "Нет подтверждения в течение 55с — сработает авто-откат через 60с."
+            return 1
+        fi
+    fi
+
+    cat > /etc/systemd/system/node-mgr-shield.service << EOF
+[Unit]
+Description=LissVPN nftables Scanner Shield (${SHIELD_NFT_TABLE})
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f ${SHIELD_DIR}/liss_shield.nft
+ExecStop=/usr/sbin/nft delete table inet ${SHIELD_NFT_TABLE}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > /etc/systemd/system/node-mgr-blocklists.service << EOF
+[Unit]
+Description=Update LissVPN Scanner Blocklists (antiscanner + skipa)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${BIN_PATH} blocklist-update --quiet
+EOF
+
+    cat > /etc/systemd/system/node-mgr-blocklists.timer << EOF
+[Unit]
+Description=Daily LissVPN Scanner Blocklist Update
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1800
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable node-mgr-shield.service >/dev/null 2>&1 || true
+    systemctl enable --now node-mgr-blocklists.timer >/dev/null 2>&1 || true
+
+    local c4 c6
+    c4=$(wc -l < "$SHIELD_DIR/block4.list" 2>/dev/null | tr -d ' ' || echo 0)
+    c6=$(wc -l < "$SHIELD_DIR/block6.list" 2>/dev/null | tr -d ' ' || echo 0)
+    _log_fix "nftables shield active (${SHIELD_NFT_TABLE}: ${c4} v4, ${c6} v6, stealth=${CFG_STEALTH_ICMP}, docker_guard=${CFG_DOCKER_GUARD}, scope=${CFG_BAN_SCOPE})"
+    log_success "Щит inet ${SHIELD_NFT_TABLE} активен! Сетей в бане: ${c4} IPv4 + ${c6} IPv6 | BAN_SCOPE=${CFG_BAN_SCOPE} | STEALTH_ICMP=${CFG_STEALTH_ICMP} | DOCKER_GUARD=${CFG_DOCKER_GUARD}"
+}
+
+shield_cmd() {
+    local sub="${1:-status}"
+    _init_env
+    case "$sub" in
+        apply|on|enable)
+            apply_nft_shield
+            ;;
+        disable|off|stop)
+            nft delete table inet "$SHIELD_NFT_TABLE" 2>/dev/null || true
+            systemctl disable --now node-mgr-shield.service 2>/dev/null || true
+            systemctl disable --now node-mgr-blocklists.timer 2>/dev/null || true
+            log_success "Щит inet ${SHIELD_NFT_TABLE} отключён (UFW не тронут)."
+            ;;
+        status|*)
+            print_header "СТАТУС NFTABLES ЩИТА (${SHIELD_NFT_TABLE})"
+            local active="НЕТ"
+            nft list table inet "$SHIELD_NFT_TABLE" >/dev/null 2>&1 && active="АКТИВЕН"
+            local c4 c6 bans4
+            c4=$(wc -l < "$SHIELD_DIR/block4.list" 2>/dev/null | tr -d ' ' || echo 0)
+            c6=$(wc -l < "$SHIELD_DIR/block6.list" 2>/dev/null | tr -d ' ' || echo 0)
+            bans4=$(nft list set inet "$SHIELD_NFT_TABLE" banned4 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | wc -l | tr -d ' ' || echo 0)
+            box_top "ПАРАМЕТРЫ ЩИТА"
+            box_kv "Таблица nftables" "${active} (inet ${SHIELD_NFT_TABLE})"
+            box_kv "Блок-листы" "${CFG_BLOCKLISTS} (${c4} v4 / ${c6} v6 сетей)"
+            box_kv "STEALTH_ICMP (anti-ping)" "${CFG_STEALTH_ICMP:-y}"
+            box_kv "DOCKER_GUARD" "${CFG_DOCKER_GUARD:-y}"
+            box_kv "BAN_SCOPE" "${CFG_BAN_SCOPE:-except-xray} (активных банов v4: ${bans4})"
+            box_kv "Таймер автообновления" "$(systemctl is-active node-mgr-blocklists.timer 2>/dev/null || echo inactive)"
+            box_kv "Telegram-алерты банов" "$([ -n "${CFG_TG_BOT_TOKEN:-}" ] && [ -n "${CFG_TG_CHAT_ID:-}" ] && echo "вкл (chat ${CFG_TG_CHAT_ID})" || echo "выкл")"
+            box_bottom
+            ;;
+    esac
+}
+
+configure_telegram_alerts() {
+    _init_env
+    print_header "TELEGRAM-УВЕДОМЛЕНИЯ О БАНАХ FAIL2BAN"
+    echo -e "  ${DIM}Текущий токен: $([ -n "${CFG_TG_BOT_TOKEN:-}" ] && echo "задан (***${CFG_TG_BOT_TOKEN: -6})" || echo "не задан") | Chat ID: ${CFG_TG_CHAT_ID:-не задан}${NC}"
+    echo -e "    ${ORANGE}1)${NC} Настроить / изменить TG Bot Token и Chat ID"
+    echo -e "    ${ORANGE}2)${NC} Отправить тестовое уведомление"
+    echo -e "    ${ORANGE}3)${NC} Отключить уведомления (очистить токен)"
+    echo -e "    ${ORANGE}0)${NC} ${GRAPHITE}Назад${NC}"
+    local tc=""
+    prompt_choice "Выбор [1-3, 0=Назад]: " 3 tc || return $?
+    case "$tc" in
+        1)
+            prompt_input "Telegram Bot Token" CFG_TG_BOT_TOKEN "${CFG_TG_BOT_TOKEN:-}" "1" || return $?
+            prompt_input "Telegram Chat ID" CFG_TG_CHAT_ID "${CFG_TG_CHAT_ID:-}" || return $?
+            save_shield_conf
+            log_success "Настройки Telegram сохранены в ${SHIELD_CONF}. Примените Fail2ban [7] / [4] для активации."
+            ;;
+        2)
+            if [ -z "${CFG_TG_BOT_TOKEN:-}" ] || [ -z "${CFG_TG_CHAT_ID:-}" ]; then
+                log_warning "Сначала задайте Bot Token и Chat ID (пункт 1)."
+                return 0
+            fi
+            local host_n; host_n=$(hostname 2>/dev/null || echo "vpn-node")
+            if curl -fsS --max-time 8 -X POST "https://api.telegram.org/bot${CFG_TG_BOT_TOKEN}/sendMessage" \
+                -d "chat_id=${CFG_TG_CHAT_ID}" \
+                --data-urlencode "text=🛡️ LissVPN Shield (${host_n}): тестовое уведомление о банах работает!" >/dev/null; then
+                log_success "Тестовое сообщение отправлено в Telegram!"
+            else
+                log_error "Не удалось отправить сообщение — проверьте токен и Chat ID."
+            fi
+            ;;
+        3)
+            CFG_TG_BOT_TOKEN=""
+            CFG_TG_CHAT_ID=""
+            save_shield_conf
+            log_success "Telegram-уведомления отключены."
+            ;;
+    esac
+}
+
+install_fail2ban() {
+    print_header "УСТАНОВКА И НАСТРОЙКА FAIL2BAN (CGNAT-SAFE + DISTINCT PORTSCAN)"
+
+    local yn_rc=0
+    prompt_yn "Настроить и запустить службу Fail2ban? (y/n)" "y" "$CFG_INSTALL_FAIL2BAN" || yn_rc=$?
+    if [ "$yn_rc" -ne 0 ]; then
+        return "$yn_rc"
     fi
 
     if ! command -v fail2ban-client >/dev/null 2>&1; then
@@ -4560,7 +5205,7 @@ install_fail2ban() {
     rm -f /var/run/fail2ban/fail2ban.sock /run/fail2ban/fail2ban.sock /var/run/fail2ban/fail2ban.pid 2>/dev/null || true
     rm -f /etc/fail2ban/jail.d/*.local /etc/fail2ban/jail.d/*.conf 2>/dev/null || true
 
-    mkdir -p "$CADDY_DIR/logs" /var/log/remnanode /etc/fail2ban/filter.d /etc/fail2ban/action.d
+    mkdir -p "$CADDY_DIR/logs" /var/log/remnanode /etc/fail2ban/filter.d /etc/fail2ban/action.d /usr/local/libexec
     touch "$CADDY_DIR/logs/access.log"
     chmod 644 "$CADDY_DIR/logs/access.log"
 
@@ -4575,6 +5220,93 @@ actionunban = [ -n "<ip>" ] && ufw delete deny from <ip> to any
 EOF
     fi
 
+    # CGNAT-safe бан через nftables (table inet liss_shield) с fallback на UFW
+    cat > /etc/fail2ban/action.d/nft-liss-ban.conf << EOF
+[Definition]
+actionstart =
+actionstop =
+actioncheck =
+actionban = if nft list table inet ${SHIELD_NFT_TABLE} >/dev/null 2>&1; then if echo "<ip>" | grep -q ":"; then nft add element inet ${SHIELD_NFT_TABLE} banned6 "{ <ip> timeout <bantime>s }" >/dev/null 2>&1 || true; else nft add element inet ${SHIELD_NFT_TABLE} banned4 "{ <ip> timeout <bantime>s }" >/dev/null 2>&1 || true; fi; elif command -v ufw >/dev/null 2>&1; then ufw insert 1 deny from <ip> to any >/dev/null 2>&1 || true; fi
+actionunban = if nft list table inet ${SHIELD_NFT_TABLE} >/dev/null 2>&1; then if echo "<ip>" | grep -q ":"; then nft delete element inet ${SHIELD_NFT_TABLE} banned6 "{ <ip> }" >/dev/null 2>&1 || true; else nft delete element inet ${SHIELD_NFT_TABLE} banned4 "{ <ip> }" >/dev/null 2>&1 || true; fi; elif command -v ufw >/dev/null 2>&1; then ufw delete deny from <ip> to any >/dev/null 2>&1 || true; fi
+EOF
+
+    cat > /usr/local/libexec/node-mgr-tg-ban.sh << 'EOF'
+#!/usr/bin/env bash
+[ -f /etc/node-mgr-shield.conf ] && . /etc/node-mgr-shield.conf 2>/dev/null || true
+[ -n "${CFG_TG_BOT_TOKEN:-}" ] && [ -n "${CFG_TG_CHAT_ID:-}" ] || exit 0
+jail="${1:-unknown}"; ip="${2:-unknown}"; bt="${3:-0}"
+host=$(hostname 2>/dev/null || echo "node")
+msg="🚫 Fail2ban [${host}]
+Jail: ${jail}
+IP: ${ip}
+Срок: ${bt}s"
+curl -fsS --max-time 6 -X POST "https://api.telegram.org/bot${CFG_TG_BOT_TOKEN}/sendMessage" \
+    -d "chat_id=${CFG_TG_CHAT_ID}" \
+    --data-urlencode "text=${msg}" >/dev/null 2>&1 || true
+EOF
+    chmod 700 /usr/local/libexec/node-mgr-tg-ban.sh
+
+    cat > /etc/fail2ban/action.d/telegram-notify.conf << 'EOF'
+[Definition]
+actionstart =
+actionstop =
+actioncheck =
+actionban = /usr/local/libexec/node-mgr-tg-ban.sh "<name>" "<ip>" "<bantime>" >/dev/null 2>&1 &
+actionunban =
+EOF
+
+    # Демон подсчёта РАЗНЫХ закрытых портов (DISTINCT DPT=), игнорируя ACK/FIN/RST/PSH хвосты CGNAT
+    cat > /usr/local/libexec/node-mgr-portscan-watch.py << 'PYEOF'
+#!/usr/bin/env python3
+import collections, re, subprocess, sys, time
+
+WINDOW = 600
+DISTINCT_LIMIT = 6
+COOLDOWN = 600
+
+IGNORE_RE = re.compile(r'PROTO=TCP .* (ACK|FIN|RST|PSH) ')
+SRC_RE = re.compile(r'(?:\[UFW BLOCK\]|liss-drop:) .*?\bSRC=([0-9a-fA-F:.]+)\b.*?\bDPT=([0-9]+)\b')
+
+hits = collections.defaultdict(collections.deque)
+last_emit = {}
+
+proc = subprocess.Popen(["journalctl", "-f", "-k", "-n", "0", "-o", "cat"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+for line in proc.stdout:
+    if "[UFW BLOCK]" not in line and "liss-drop:" not in line:
+        continue
+    if IGNORE_RE.search(line):
+        continue
+    m = SRC_RE.search(line)
+    if not m:
+        continue
+    src, dpt = m.group(1), m.group(2)
+    now = time.time()
+    dq = hits[src]
+    dq.append((now, dpt))
+    while dq and now - dq[0][0] > WINDOW:
+        dq.popleft()
+    distinct_ports = len({p for _, p in dq})
+    if distinct_ports >= DISTINCT_LIMIT and now - last_emit.get(src, 0) > COOLDOWN:
+        last_emit[src] = now
+        subprocess.run(["logger", "-t", "liss-portscan", f"PORTSCAN_DISTINCT SRC={src} PORTS={distinct_ports}"], check=False)
+PYEOF
+    chmod 755 /usr/local/libexec/node-mgr-portscan-watch.py
+
+    cat > /etc/systemd/system/node-mgr-portscan.service << 'EOF'
+[Unit]
+Description=LissVPN CGNAT-safe Distinct Portscan Watcher
+After=systemd-journald.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/libexec/node-mgr-portscan-watch.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
     cat > /etc/fail2ban/filter.d/caddy-status.conf << 'EOF'
 [Definition]
 failregex = ^.*"remote_ip":"<HOST>".*"status":(400|401|403|404|405|444)\b.*$
@@ -4586,8 +5318,7 @@ EOF
 
     cat > /etc/fail2ban/filter.d/portscan.conf << 'EOF'
 [Definition]
-failregex = ^.*\[UFW BLOCK\].*SRC=<HOST>.*$
-            ^.*PORTSCAN BLOCK:.*SRC=<HOST>.*$
+failregex = ^.*PORTSCAN_DISTINCT SRC=<HOST>\b.*$
 ignoreregex =
 EOF
 
@@ -4605,28 +5336,16 @@ EOF
         ssh_logpath_line="logpath = /var/log/auth.log"
     fi
 
-    local portscan_log="/var/log/kern.log"
-    local portscan_backend="auto"
-    local portscan_extra="logpath = /var/log/kern.log"
-    if [ ! -f "$portscan_log" ] && [ -f /var/log/messages ]; then
-        portscan_log="/var/log/messages"
-        portscan_extra="logpath = /var/log/messages"
-    elif [ ! -f "$portscan_log" ]; then
-        if [ "$ssh_backend" = "systemd" ]; then
-            portscan_backend="systemd"
-            portscan_extra="journalmatch = _TRANSPORT=kernel"
-        else
-            touch /var/log/kern.log
-            chmod 640 /var/log/kern.log
-            portscan_backend="polling"
-            portscan_extra="logpath = /var/log/kern.log"
-        fi
+    local portscan_backend="systemd" portscan_extra="journalmatch = SYSLOG_IDENTIFIER=liss-portscan"
+    if ! python3 -c "import systemd.journal" >/dev/null 2>&1; then
+        portscan_backend="auto"
+        portscan_extra="logpath = /var/log/syslog"
+        [ ! -f /var/log/syslog ] && [ -f /var/log/messages ] && portscan_extra="logpath = /var/log/messages"
     fi
 
-    local f2b_banaction="iptables-multiport"
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-        f2b_banaction="ufw"
-    elif command -v iptables >/dev/null 2>&1; then
+        :
+    elif command -v iptables >/dev/null 2>&1 && ! nft list table inet "$SHIELD_NFT_TABLE" >/dev/null 2>&1; then
         local c_port n_port
         c_port=$(get_saved_caddy_port)
         n_port=$(get_saved_node_port)
@@ -4638,7 +5357,7 @@ After=network.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'iptables -N PORTSCAN 2>/dev/null || iptables -F PORTSCAN; iptables -A PORTSCAN -p tcp --syn -m limit --limit 10/min --limit-burst 20 -j RETURN; iptables -A PORTSCAN -p tcp --syn -j LOG --log-prefix "PORTSCAN BLOCK: " --log-level 4; iptables -C INPUT -p tcp --syn -m multiport ! --dports ${ssh_port},80,443,${c_port},${n_port} -j PORTSCAN 2>/dev/null || iptables -A INPUT -p tcp --syn -m multiport ! --dports ${ssh_port},80,443,${c_port},${n_port} -j PORTSCAN'
+ExecStart=/bin/sh -c 'iptables -N PORTSCAN 2>/dev/null || iptables -F PORTSCAN; iptables -A PORTSCAN -p tcp --syn -m limit --limit 10/min --limit-burst 20 -j RETURN; iptables -A PORTSCAN -p tcp --syn -j LOG --log-prefix "liss-drop: " --log-level 4; iptables -C INPUT -p tcp --syn -m multiport ! --dports ${ssh_port},80,443,${c_port},${n_port} -j PORTSCAN 2>/dev/null || iptables -A INPUT -p tcp --syn -m multiport ! --dports ${ssh_port},80,443,${c_port},${n_port} -j PORTSCAN'
 ExecStop=/bin/sh -c 'iptables -D INPUT -p tcp --syn -m multiport ! --dports ${ssh_port},80,443,${c_port},${n_port} -j PORTSCAN 2>/dev/null || true; iptables -F PORTSCAN 2>/dev/null || true; iptables -X PORTSCAN 2>/dev/null || true'
 
 [Install]
@@ -4648,21 +5367,25 @@ PORTSCAN_EOF
         systemctl enable --now portscan-detect.service >/dev/null 2>&1 || true
     fi
 
-    local panel_ip_ignore cf_ips_ignore
+    local panel_ip_ignore cf_ips_ignore tg_action=""
     panel_ip_ignore=$(get_saved_panel_ip)
     cf_ips_ignore="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32"
+    if [ -n "${CFG_TG_BOT_TOKEN:-}" ] && [ -n "${CFG_TG_CHAT_ID:-}" ]; then
+        tg_action=$'\n          telegram-notify'
+    fi
 
     cat > /etc/fail2ban/jail.local << EOF
 [DEFAULT]
-banaction = ${f2b_banaction}
-banaction_allports = ${f2b_banaction}
-ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 ${panel_ip_ignore} ${cf_ips_ignore}
+banaction = nft-liss-ban
+banaction_allports = nft-liss-ban
+action = %(banaction)s${tg_action}
+ignoreip = 127.0.0.1/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 ${panel_ip_ignore} ${cf_ips_ignore} ${CFG_TRUSTED_IPS:-}
 bantime = 1h
 findtime = 10m
 maxretry = 5
 bantime.increment = true
 bantime.factor = 2
-bantime.maxtime = 7d
+bantime.maxtime = 30d
 
 [sshd]
 enabled = true
@@ -4673,6 +5396,17 @@ ${ssh_logpath_line}
 maxretry = 4
 bantime = 1h
 
+[portscan]
+enabled = true
+filter = portscan
+backend = ${portscan_backend}
+${portscan_extra}
+maxretry = 1
+findtime = 10m
+bantime = 6h
+bantime.increment = true
+bantime.maxtime = 30d
+
 [caddy-status]
 enabled = false
 port = 80,443
@@ -4682,18 +5416,10 @@ logpath = ${CADDY_DIR}/logs/access.log
 maxretry = 15
 findtime = 10m
 bantime = 1h
-
-[portscan]
-enabled = false
-filter = portscan
-backend = ${portscan_backend}
-${portscan_extra}
-maxretry = 5
-findtime = 10m
-bantime = 24h
 EOF
 
     systemctl daemon-reload
+    systemctl enable --now node-mgr-portscan.service >/dev/null 2>&1 || true
     systemctl enable fail2ban >/dev/null 2>&1 || true
     systemctl restart fail2ban >/dev/null 2>&1 || true
 
@@ -4701,8 +5427,8 @@ EOF
     if systemctl is-active --quiet fail2ban && fail2ban-client ping >/dev/null 2>&1; then
         local jails
         jails=$(fail2ban-client status 2>/dev/null | awk -F'Jail list:' '/Jail list:/ {gsub(/^[ \t]+/, "", $2); print $2}')
-        _log_fix "Fail2ban started (jails: ${jails})"
-        log_success "Fail2ban стабильно запущен! Активные джейлы: ${ORANGE}${jails}${NC}"
+        _log_fix "Fail2ban CGNAT-safe started (jails: ${jails}, maxtime=30d, ban_scope=${CFG_BAN_SCOPE})"
+        log_success "Fail2ban запущен (bantime.maxtime=30d, CGNAT DISTINCT portscan)! Джейлы: ${ORANGE}${jails}${NC}"
         STATUS_FAIL2BAN="установлен"
     else
         log_error "Ошибка запуска Fail2ban. Вывод fail2ban-client -t:"
@@ -4720,7 +5446,7 @@ connect_netbird() {
         setup_key="$CFG_NETBIRD_SETUP_KEY"
     else
         while [ -z "$setup_key" ]; do
-            read -p "  ${ORANGE}>${NC} Введите Setup Key для NetBird: " -r setup_key
+            prompt_input "Введите Setup Key для NetBird" setup_key || return $?
             if [ -z "$setup_key" ]; then
                 log_error "Setup Key не может быть пустым."
             elif ! validate_setup_key "$setup_key"; then
@@ -4754,28 +5480,31 @@ connect_netbird() {
 install_netbird() {
     print_header "УСТАНОВКА NETBIRD MESH VPN"
 
-    local nb_status=0
+    local nb_status=0 yn_rc=0
     check_existing_netbird || nb_status=$?
     if [ $nb_status -eq 0 ]; then
         log_info "NetBird уже установлен и подключен (${DETAIL_NETBIRD_IP:-wt0})."
-        if ! prompt_yn "Переподключить с новым Setup Key? (y/n): " "n" "$CFG_INSTALL_NETBIRD"; then
+        prompt_yn "Переподключить с новым Setup Key? (y/n)" "n" "$CFG_INSTALL_NETBIRD" || yn_rc=$?
+        if [ "$yn_rc" -ne 0 ]; then
             STATUS_NETBIRD="уже подключен"
-            return 0
+            return "$yn_rc"
         fi
         connect_netbird
         return $?
     elif [ $nb_status -eq 2 ]; then
         log_info "NetBird установлен, но не подключен."
-        if prompt_yn "Подключить NetBird по Setup Key? (y/n): " "y" "$CFG_INSTALL_NETBIRD"; then
+        prompt_yn "Подключить NetBird по Setup Key? (y/n)" "y" "$CFG_INSTALL_NETBIRD" || yn_rc=$?
+        [ "$yn_rc" -eq "$RC_CANCEL" ] && return "$RC_CANCEL"
+        if [ "$yn_rc" -eq 0 ]; then
             connect_netbird
             return $?
         fi
         return 0
     fi
 
-    if ! prompt_yn "Установить и подключить NetBird VPN? (y/n): " "n" "$CFG_INSTALL_NETBIRD"; then
-        return 0
-    fi
+    yn_rc=0
+    prompt_yn "Установить и подключить NetBird VPN? (y/n)" "n" "$CFG_INSTALL_NETBIRD" || yn_rc=$?
+    [ "$yn_rc" -ne 0 ] && return "$yn_rc"
 
     log_info "Скачивание официального установщика NetBird..."
     local nb_script
@@ -4804,19 +5533,19 @@ install_monitoring() {
         return 1
     fi
 
-    local mon_status=0
+    local mon_status=0 yn_rc=0
     check_existing_monitoring || mon_status=$?
     if [ $mon_status -eq 0 ]; then
         log_info "Стек мониторинга уже запущен в ${MONITORING_DIR}."
-        if ! prompt_yn "Переустановить и перезаписать конфигурацию мониторинга? (y/n): " "n" "$CFG_INSTALL_MONITORING"; then
+        prompt_yn "Переустановить и перезаписать конфигурацию мониторинга? (y/n)" "n" "$CFG_INSTALL_MONITORING" || yn_rc=$?
+        if [ "$yn_rc" -ne 0 ]; then
             STATUS_MONITORING="уже установлен"
-            return 0
+            return "$yn_rc"
         fi
         docker compose --project-directory "$MONITORING_DIR" down 2>/dev/null || true
     else
-        if ! prompt_yn "Установить стек мониторинга (cAdvisor + Node Exporter + vmagent)? (y/n): " "n" "$CFG_INSTALL_MONITORING"; then
-            return 0
-        fi
+        prompt_yn "Установить стек мониторинга (cAdvisor + Node Exporter + vmagent)? (y/n)" "n" "$CFG_INSTALL_MONITORING" || yn_rc=$?
+        [ "$yn_rc" -ne 0 ] && return "$yn_rc"
     fi
 
     update_component_versions
@@ -4826,8 +5555,8 @@ install_monitoring() {
         instance_name="$CFG_INSTANCE_NAME"
     else
         while [ -z "$instance_name" ]; do
-            read -p "  ${ORANGE}>${NC} Имя ноды для меток в Grafana [${NODE_NAME:-$(hostname)}]: " -r instance_name
-            instance_name="${instance_name:-${NODE_NAME:-$(hostname)}}"
+            local def_inst="${NODE_NAME:-$(hostname)}"
+            prompt_input "Имя ноды для меток в Grafana [${def_inst}]" instance_name "$def_inst" || return $?
             if ! validate_instance_name "$instance_name"; then
                 instance_name=""
             fi
@@ -4838,7 +5567,7 @@ install_monitoring() {
         grafana_ip="$CFG_GRAFANA_IP"
     else
         while [ -z "$grafana_ip" ]; do
-            read -p "  ${ORANGE}>${NC} IP сервера Grafana / VictoriaMetrics (например 100.64.0.1): " -r grafana_ip
+            prompt_input "IP сервера Grafana / VictoriaMetrics (например 100.64.0.1)" grafana_ip || return $?
             if ! validate_ip "$grafana_ip"; then
                 log_error "Введите корректный IPv4-адрес."
                 grafana_ip=""
@@ -4967,7 +5696,7 @@ EOF
 
 run_verify_stack() {
     _init_env
-    print_header "E2E ВЕРИФИКАЦИЯ СТЕКА: CADDY L4 (:443) ──► VISION + XHTTP TLS + WARP"
+    print_header "E2E ВЕРИФИКАЦИЯ СТЕКА: CADDY L4 (:443) ──► VISION + XHTTP REALITY + WARP"
 
     local v_dom x_dom c_port v_port x_port
     v_dom=$(get_saved_caddy_domain)
@@ -5001,9 +5730,9 @@ run_verify_stack() {
         box_row "${YELLOW}${BOLD}[ WARN ]${NC} Сокет Xray Vision 127.0.0.1:${v_port} не слушается"
     fi
     if echo "$ss_out" | grep -qE "127\.0\.0\.1:${x_port}[[:space:]]"; then
-        box_row "${GREEN}${BOLD}[ PASS ]${NC} Внутренний Xray XHTTP TLS: 127.0.0.1:${x_port}"
+        box_row "${GREEN}${BOLD}[ PASS ]${NC} Внутренний Xray XHTTP Reality: 127.0.0.1:${x_port}"
     else
-        box_row "${YELLOW}${BOLD}[ WARN ]${NC} Сокет Xray XHTTP TLS 127.0.0.1:${x_port} не слушается"
+        box_row "${YELLOW}${BOLD}[ WARN ]${NC} Сокет Xray XHTTP Reality 127.0.0.1:${x_port} не слушается"
     fi
     if echo "$ss_out" | grep -qE "127\.0\.0\.1:${c_port}[[:space:]]"; then
         box_row "${GREEN}${BOLD}[ PASS ]${NC} Внутренний Selfsteal: 127.0.0.1:${c_port}"
@@ -5055,18 +5784,12 @@ run_verify_stack() {
         x_code=$(curl -sS -o /dev/null -w "%{http_code}" --http2 --tlsv1.2 --connect-timeout 5 --max-time 8 \
             --resolve "${x_dom}:443:127.0.0.1" "https://${x_dom}/" 2>/dev/null || true)
         x_code="${x_code:-000}"
-        if [ "$(get_saved_node_role)" = "relay" ]; then
-            if [ "$x_code" = "200" ]; then
-                box_row "${GREEN}${BOLD}[ PASS ]${NC} L4 -> XHTTP Reality Fallback E2E (${x_dom}:443 -> :${x_port} -> :${c_port}): HTTP 200"
-            elif [ "$x_code" != "000" ]; then
-                box_row "${GREEN}${BOLD}[ PASS ]${NC} L4 -> XHTTP E2E (${x_dom}:443 -> :${x_port}): HTTP ${x_code}"
-            else
-                box_row "${YELLOW}${BOLD}[ WARN ]${NC} L4 -> XHTTP Reality E2E (${x_dom}:443): рукопожатие не прошло (код 000)"
-            fi
+        if [ "$x_code" = "200" ]; then
+            box_row "${GREEN}${BOLD}[ PASS ]${NC} L4 -> XHTTP Reality Fallback E2E (${x_dom}:443 -> :${x_port} -> :${c_port}): HTTP 200"
         elif [ "$x_code" != "000" ]; then
-            box_row "${GREEN}${BOLD}[ PASS ]${NC} L4 -> XHTTP TLS E2E (${x_dom}:443 -> :${x_port}, доверенный SSL): HTTP ${x_code}"
+            box_row "${GREEN}${BOLD}[ PASS ]${NC} L4 -> XHTTP Reality E2E (${x_dom}:443 -> :${x_port}): HTTP ${x_code}"
         else
-            box_row "${YELLOW}${BOLD}[ WARN ]${NC} L4 -> XHTTP TLS E2E (${x_dom}:443): рукопожатие TLS не прошло (код 000)"
+            box_row "${YELLOW}${BOLD}[ WARN ]${NC} L4 -> XHTTP Reality E2E (${x_dom}:443): рукопожатие не прошло (код 000)"
         fi
     fi
 
@@ -5082,9 +5805,7 @@ run_verify_stack() {
     box_bottom
     echo
 
-    box_top "3/3 · DNS-ЗАПИСИ (VISION DNS-ONLY / XHTTP CDN) И CLOUDFLARE WARP"
-    local x_cdn_mode
-    x_cdn_mode=$(get_saved_xhttp_cdn)
+    box_top "3/3 · DNS-ЗАПИСИ (DNS-ONLY / СЕРОЕ ОБЛАКО) И CLOUDFLARE WARP"
     if [ -n "$v_dom" ]; then
         local vr_ip=""
         vr_ip=$(resolve_host_to_ip "$v_dom")
@@ -5099,30 +5820,12 @@ run_verify_stack() {
     if [ -n "$x_dom" ]; then
         local xr_ip=""
         xr_ip=$(resolve_host_to_ip "$x_dom")
-        if [[ "$x_cdn_mode" =~ ^[Yy]$ ]]; then
-            if [ -n "$xr_ip" ] && [ "$xr_ip" != "$NODE_IP" ]; then
-                box_row "${GREEN}${BOLD}[ PASS ]${NC} DNS XHTTP ${x_dom} -> ${xr_ip} (Cloudflare CDN Proxied — оранжевое облако активно)"
-                local cdn_code=""
-                cdn_code=$(curl -sS -o /dev/null -w "%{http_code}" --http2 --connect-timeout 6 --max-time 10 "https://${x_dom}/" 2>/dev/null || true)
-                cdn_code="${cdn_code:-000}"
-                if [ "$cdn_code" != "000" ] && [ "$cdn_code" != "525" ] && [ "$cdn_code" != "526" ] && [ "$cdn_code" != "522" ]; then
-                    box_row "${GREEN}${BOLD}[ PASS ]${NC} Cloudflare CDN -> Origin E2E (https://${x_dom}/): HTTP ${cdn_code} (SSL Full strict OK)"
-                else
-                    box_row "${YELLOW}${BOLD}[ WARN ]${NC} Cloudflare CDN -> Origin E2E (https://${x_dom}/): HTTP ${cdn_code} (проверьте SSL=Full strict и сертификат XHTTP)"
-                fi
-            elif [ "$xr_ip" = "$NODE_IP" ]; then
-                box_row "${YELLOW}${BOLD}[ WARN ]${NC} DNS XHTTP ${x_dom} -> ${xr_ip} (прямой IP; включите оранжевое облако Cloudflare для CDN-резерва)"
-            else
-                box_row "${YELLOW}${BOLD}[ WARN ]${NC} DNS XHTTP ${x_dom}: A-запись не найдена"
-            fi
+        if [ "$xr_ip" = "$NODE_IP" ]; then
+            box_row "${GREEN}${BOLD}[ PASS ]${NC} DNS XHTTP ${x_dom} -> ${xr_ip} (DNS-only, серое облако — верно для XHTTP Reality)"
+        elif [ -n "$xr_ip" ]; then
+            box_row "${YELLOW}${BOLD}[ WARN ]${NC} DNS XHTTP ${x_dom} -> ${xr_ip} (отличается от IP ноды ${NODE_IP}; включите серое облако DNS-only)"
         else
-            if [ "$xr_ip" = "$NODE_IP" ]; then
-                box_row "${GREEN}${BOLD}[ PASS ]${NC} DNS XHTTP ${x_dom} -> ${xr_ip} (DNS-only, указывает прямо на ноду)"
-            elif [ -n "$xr_ip" ]; then
-                box_row "${YELLOW}${BOLD}[ WARN ]${NC} DNS XHTTP ${x_dom} -> ${xr_ip} (отличается от IP ноды ${NODE_IP}; если это Cloudflare CDN, задайте CFG_XHTTP_CDN=y)"
-            else
-                box_row "${YELLOW}${BOLD}[ WARN ]${NC} DNS XHTTP ${x_dom}: A-запись не найдена"
-            fi
+            box_row "${YELLOW}${BOLD}[ WARN ]${NC} DNS XHTTP ${x_dom}: A-запись не найдена"
         fi
     fi
 
@@ -5170,6 +5873,748 @@ run_verify_stack() {
     fi
     box_bottom
     echo
+}
+
+# ═══════════════════════════════════════════════════════════════════
+#  ПЕРВИЧНАЯ ДИАГНОСТИКА VPS (PRECHECK) — ПОДОЙДЁТ ЛИ СЕРВЕР
+# ═══════════════════════════════════════════════════════════════════
+run_precheck() {
+    _init_env
+    print_header "PRECHECK — ПЕРВИЧНАЯ ДИАГНОСТИКА VPS"
+    log_info "Проверка железа, ядра, IP-репутации и связности (только чтение, ~5–8 сек)..."
+
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    trap 'rm -rf "$tmp_dir"' RETURN
+
+    local os_pretty="unknown" virt="unknown" cpu_cores=1 ram_mb=0 disk_free_gb=0
+    local tcp_cc="unknown" cake_avail="no" cpu_psi="0.00" port443_busy="no" docker_ok="no"
+    os_pretty=$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2; exit}' /etc/os-release 2>/dev/null || echo "${OS:-Linux}")
+    virt=$(detect_virt 2>/dev/null || echo "unknown")
+    cpu_cores=$(nproc 2>/dev/null || echo 1)
+    ram_mb=$(awk '/^MemTotal:/{printf "%d", $2/1024; exit}' /proc/meminfo 2>/dev/null || echo 0)
+    disk_free_gb=$(df -BG / 2>/dev/null | awk 'NR==2{gsub(/G/,"",$4); printf "%d", $4}')
+    [ -z "$disk_free_gb" ] && disk_free_gb=0
+    tcp_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+    if modinfo sch_cake >/dev/null 2>&1 || grep -q '^sch_cake ' /proc/modules 2>/dev/null; then
+        cake_avail="yes"
+    fi
+    if [ -r /proc/pressure/cpu ]; then
+        cpu_psi=$(awk '/^some /{for(i=1;i<=NF;i++) if($i~/^avg10=/){split($i,a,"="); print a[2]; exit}}' /proc/pressure/cpu 2>/dev/null || echo "0.00")
+    fi
+    if ss -tlnH 'sport = :443' 2>/dev/null | grep -q .; then
+        port443_busy="yes"
+    fi
+    command -v docker >/dev/null 2>&1 && docker_ok="yes"
+
+    local ip="${NODE_IP:-}"
+    if [ -z "$ip" ] || [ "$ip" = "127.0.0.1" ]; then
+        ip=$(curl -4 -fsS --max-time 4 https://api.ipify.org 2>/dev/null || true)
+    fi
+
+    # Параллельный сбор IP-информации и репутации
+    curl -4 -fsS --max-time 6 "https://ipinfo.io/json" > "$tmp_dir/ipinfo.json" 2>/dev/null &
+    curl -4 -fsS --max-time 6 "http://ip-api.com/json?fields=status,countryCode,isp,as,proxy,hosting,mobile,query" > "$tmp_dir/ipapi.json" 2>/dev/null &
+    if [ -n "$ip" ]; then
+        curl -4 -fsS --max-time 6 "https://proxycheck.io/v2/${ip}?vpn=1&asn=1&risk=1" > "$tmp_dir/proxycheck.json" 2>/dev/null &
+        curl -4 -fsS --max-time 7 -A "Mozilla/5.0" "https://scamalytics.com/ip/${ip}" > "$tmp_dir/scam.html" 2>/dev/null &
+    fi
+    wait
+
+    local country="??" asn_org="unknown" isp="unknown" is_hosting="?" is_proxy="?" scam_score="-1" pc_risk="-1" pc_proxy="?"
+    if command -v python3 >/dev/null 2>&1; then
+        eval "$(python3 - "$tmp_dir" "$ip" <<'PYEOF'
+import json, os, re, shlex, sys
+
+d, ip = sys.argv[1], sys.argv[2]
+def read_json(name):
+    p = os.path.join(d, name)
+    if not os.path.exists(p): return {}
+    try:
+        with open(p, 'r', encoding='utf-8', errors='ignore') as f: return json.load(f)
+    except Exception: return {}
+
+ii = read_json('ipinfo.json')
+ia = read_json('ipapi.json')
+pc = read_json('proxycheck.json')
+
+if not ip:
+    ip = ii.get('ip') or ia.get('query') or ''
+country = ii.get('country') or ia.get('countryCode') or '??'
+asn_org = ii.get('org') or ia.get('as') or 'unknown'
+isp = ia.get('isp') or ii.get('org') or 'unknown'
+is_hosting = 'yes' if ia.get('hosting') else ('no' if ia.get('status') == 'success' else '?')
+is_proxy = 'yes' if ia.get('proxy') else ('no' if ia.get('status') == 'success' else '?')
+
+pc_node = pc.get(ip, {}) if isinstance(pc, dict) and ip else {}
+pc_risk = str(pc_node.get('risk', -1))
+pc_proxy = str(pc_node.get('proxy', '?'))
+
+scam_score = '-1'
+scam_p = os.path.join(d, 'scam.html')
+if os.path.exists(scam_p):
+    with open(scam_p, 'r', encoding='utf-8', errors='ignore') as f:
+        txt = f.read()
+    m = re.search(r'"score"\s*:\s*"?(\d+)"?', txt) or re.search(r'Fraud Score:\s*(\d+)', txt)
+    if m:
+        scam_score = m.group(1)
+
+for k, v in [('ip', ip), ('country', country), ('asn_org', asn_org), ('isp', isp),
+             ('is_hosting', is_hosting), ('is_proxy', is_proxy),
+             ('pc_risk', pc_risk), ('pc_proxy', pc_proxy), ('scam_score', scam_score)]:
+    print(f"{k}={shlex.quote(str(v))}")
+PYEOF
+)"
+    fi
+
+    local role_guess="EXIT (Зарубежная Exit-нода)"
+    [ "$country" = "RU" ] && role_guess="BRIDGE (Российский мост)"
+
+    # Сетевые проверки в зависимости от роли (RU-мост vs Зарубежная Exit-нода)
+    local eu_ok=0 eu_fail=0 eu_summary="" yt_http="000" cf_tcp="no"
+    local yt_gl="?" yt_ggc="?" gem_http="000" gpt_http="000" cf_colo="?" cf_loc="?"
+
+    if [ "$country" = "RU" ]; then
+        local -a hosts=(
+            "Hetzner_FSN1|https://fsn1-speed.hetzner.com/100MB.bin"
+            "DO_FRA1|https://speedtest-fra1.digitalocean.com/10mb.test"
+            "Linode_FRA|https://speedtest.frankfurt.linode.com/100MB-frankfurt.bin"
+            "OVH_EU|https://proof.ovh.net/files/10Mb.dat"
+        )
+        local idx=0 entry hname hurl
+        for entry in "${hosts[@]}"; do
+            hname="${entry%%|*}"
+            hurl="${entry#*|}"
+            curl -4 -sS -o /dev/null --max-time 6 -r 0-131071 \
+                -w "${hname}|%{http_code}|%{time_total}|%{speed_download}\n" "$hurl" > "$tmp_dir/eu_${idx}.txt" 2>/dev/null &
+            idx=$((idx + 1))
+        done
+        curl -4 -sS -o /dev/null --max-time 5 -w '%{http_code}' "https://www.youtube.com/" > "$tmp_dir/yt_ru.txt" 2>/dev/null &
+        (timeout 3 bash -c 'echo >/dev/tcp/1.1.1.1/443' >/dev/null 2>&1 && echo "yes" || echo "no") > "$tmp_dir/cf_tcp.txt" &
+        wait
+
+        yt_http=$(cat "$tmp_dir/yt_ru.txt" 2>/dev/null || echo "000")
+        cf_tcp=$(cat "$tmp_dir/cf_tcp.txt" 2>/dev/null || echo "no")
+
+        local line code ttot spd kbps
+        for idx in 0 1 2 3; do
+            line=$(cat "$tmp_dir/eu_${idx}.txt" 2>/dev/null || true)
+            hname="${line%%|*}"
+            [ -z "$hname" ] && continue
+            IFS='|' read -r _ code ttot spd <<<"$line"
+            if [[ "$code" =~ ^(200|206)$ ]]; then
+                eu_ok=$((eu_ok + 1))
+                kbps=$(awk -v s="${spd:-0}" 'BEGIN{printf "%.0f", s/1024}')
+                eu_summary+="${hname}(${kbps}KB/s) "
+            else
+                eu_fail=$((eu_fail + 1))
+                eu_summary+="${hname}(ERR:${code:-000}) "
+            fi
+        done
+    else
+        curl -4 -sS --max-time 6 -A "Mozilla/5.0" "https://www.youtube.com/" > "$tmp_dir/yt.html" 2>/dev/null &
+        curl -4 -sS --max-time 5 "https://redirector.googlevideo.com/report_mapping?di=no" > "$tmp_dir/ggc.txt" 2>/dev/null &
+        curl -4 -sS -o /dev/null --max-time 6 -w '%{http_code}' -A "Mozilla/5.0" "https://gemini.google.com/app" > "$tmp_dir/gem.txt" 2>/dev/null &
+        curl -4 -sS -o /dev/null --max-time 6 -w '%{http_code}' -A "Mozilla/5.0" "https://chatgpt.com/cdn-cgi/trace" > "$tmp_dir/gpt.txt" 2>/dev/null &
+        curl -4 -sS --max-time 5 "https://www.cloudflare.com/cdn-cgi/trace" > "$tmp_dir/cf.txt" 2>/dev/null &
+        wait
+
+        yt_gl=$(grep -o '"INNERTUBE_CONTEXT_GL":"[A-Z]*"' "$tmp_dir/yt.html" 2>/dev/null | head -n1 | cut -d'"' -f4 || true)
+        [ -z "$yt_gl" ] && yt_gl="?"
+        yt_ggc=$(sed -n 's/.*=> *\([^ ]*\).*/\1/p' "$tmp_dir/ggc.txt" 2>/dev/null | head -n1 || true)
+        [ -z "$yt_ggc" ] && yt_ggc="?"
+        gem_http=$(cat "$tmp_dir/gem.txt" 2>/dev/null || echo "000")
+        gpt_http=$(cat "$tmp_dir/gpt.txt" 2>/dev/null || echo "000")
+        cf_colo=$(awk -F= '/^colo=/{print $2; exit}' "$tmp_dir/cf.txt" 2>/dev/null || echo "?")
+        cf_loc=$(awk -F= '/^loc=/{print $2; exit}' "$tmp_dir/cf.txt" 2>/dev/null || echo "?")
+    fi
+
+    # ── Оценка пригодности (Blockers & Warnings) ──
+    local -a blockers=() warnings=()
+    case "$virt" in
+        openvz|virtuozzo) blockers+=("Виртуализация ${virt}: нет полноценного ядра/Docker/nftables/BBR") ;;
+        lxc)              warnings+=("Виртуализация LXC: возможны ограничения ядра на nftables и sch_cake/BBR") ;;
+    esac
+    if [ "${ram_mb:-0}" -lt 450 ]; then
+        blockers+=("Слишком мало RAM (${ram_mb} МБ < 512 МБ): Xray + Caddy + Docker будут падать по OOM")
+    elif [ "${ram_mb:-0}" -lt 900 ]; then
+        warnings+=("RAM ${ram_mb} МБ (< 1 ГБ): хватит для Xray+Caddy, но без мониторинга/тяжёлых правил")
+    fi
+    if [ "${disk_free_gb:-0}" -lt 3 ]; then
+        blockers+=("Мало свободного места на / (${disk_free_gb} ГБ < 3 ГБ)")
+    elif [ "${disk_free_gb:-0}" -lt 6 ]; then
+        warnings+=("Свободно всего ${disk_free_gb} ГБ на / (желательно >= 8 ГБ с учётом Docker-логов)")
+    fi
+    if awk -v p="${cpu_psi:-0}" 'BEGIN{exit !(p+0 > 15.0)}'; then
+        warnings+=("Высокий CPU contention (PSI avg10=${cpu_psi}%): возможен сильный overselling у хостера")
+    fi
+    if [ "$port443_busy" = "yes" ] && ! pgrep -x caddy >/dev/null 2>&1; then
+        warnings+=("Порт 443/tcp уже занят другим процессом (не Caddy) — потребуется освободить")
+    fi
+
+    if [ "$country" = "RU" ]; then
+        if [ "$eu_ok" -eq 0 ]; then
+            blockers+=("Нет связи ни с одним из 4 тестовых EU-хостингов (жёсткий фильтр или нет IPv4)")
+        elif [ "$eu_fail" -ge 2 ]; then
+            warnings+=("Проблемы со связностью до ${eu_fail}/4 EU-хостингов (ТСПУ/слабый аплинк)")
+        fi
+        [ "$cf_tcp" != "yes" ] && warnings+=("TCP :443 до 1.1.1.1 не проходит — возможна блокировка зарубежного 443")
+    else
+        if [ "$scam_score" -ge 75 ] 2>/dev/null || [ "$pc_risk" -ge 75 ] 2>/dev/null; then
+            warnings+=("Высокий Fraud Score (Scamalytics=${scam_score}, Risk=${pc_risk}) — частые капчи/баны Cloudflare/Google")
+        elif [ "$scam_score" -ge 40 ] 2>/dev/null || [ "$pc_risk" -ge 40 ] 2>/dev/null; then
+            warnings+=("Средний Fraud Score (Scamalytics=${scam_score}, Risk=${pc_risk}) — возможны редкие капчи")
+        fi
+        if [ "$yt_gl" = "RU" ]; then
+            warnings+=("YouTube определяет IP как RU (GL=RU) — для YouTube без рекламы/блокировок понадобится WARP")
+        fi
+        if [ "$gem_http" != "200" ] && [ "$gem_http" != "302" ]; then
+            warnings+=("Gemini вернул HTTP ${gem_http} — может потребоваться WARP/маршрутизация")
+        fi
+    fi
+
+    # ── Вывод отчёта ──
+    box_top "PRECHECK — ЖЕЛЕЗО И СИСТЕМА"
+    box_kv "IP / Страна"     "${ip:-?} (${country}) -> ${role_guess}"
+    box_kv "ASN / ISP"       "${asn_org} | ${isp}"
+    box_kv "ОС / Виртуал."   "${os_pretty} | ${virt}"
+    box_kv "CPU / RAM / Disk" "${cpu_cores} vCPU | ${ram_mb} MB RAM | ${disk_free_gb} GB free"
+    box_kv "Ядро / Сеть"     "TCP=${tcp_cc} | sch_cake=${cake_avail} | PSI_cpu=${cpu_psi}% | :443_busy=${port443_busy}"
+    box_kv "Репутация IP"    "Scam=${scam_score}/100 | ProxyCheck=${pc_risk}/100 (proxy=${pc_proxy}) | Hosting=${is_hosting}"
+    if [ "$country" = "RU" ]; then
+        box_kv "EU-связность" "${eu_ok}/4 OK — ${eu_summary:-n/a}"
+        box_kv "РФ-фильтры"   "YouTube HTTP=${yt_http} | TCP 1.1.1.1:443=${cf_tcp}"
+    else
+        box_kv "Сервисы (Exit)" "YouTube GL=${yt_gl} (GGC=${yt_ggc}) | Gemini=${gem_http} | ChatGPT=${gpt_http}"
+        box_kv "Cloudflare Edge" "colo=${cf_colo} | loc=${cf_loc}"
+    fi
+    box_bottom
+    echo
+
+    box_top "ИТОГОВЫЙ ВЕРДИКТ"
+    if [ "${#blockers[@]}" -gt 0 ]; then
+        box_row "${RED}${BOLD}❌ НЕ ПОДОЙДЁТ${NC} — обнаружены критические проблемы:"
+        local b
+        for b in "${blockers[@]}"; do
+            box_row "  ${RED}•${NC} ${b}"
+        done
+        if [ "${#warnings[@]}" -gt 0 ]; then
+            local w
+            for w in "${warnings[@]}"; do
+                box_row "  ${YELLOW}•${NC} ${w}"
+            done
+        fi
+    elif [ "${#warnings[@]}" -gt 0 ]; then
+        box_row "${YELLOW}${BOLD}⚠️  ПОДОЙДЁТ С ОГОВОРКАМИ${NC} (${role_guess}):"
+        local w
+        for w in "${warnings[@]}"; do
+            box_row "  ${YELLOW}•${NC} ${w}"
+        done
+        box_row "  ${DIM}Совет: проверь замечания выше или запускай node-mgr auto-deploy / install${NC}"
+    else
+        box_row "${GREEN}${BOLD}✅ ПОДОЙДЁТ ИДЕАЛЬНО${NC} (${role_guess})"
+        if [ "$country" = "RU" ]; then
+            box_row "  ${DIM}Следующий шаг: node-mgr install -> [8] Настроить RU Bridge (HAProxy) + Shield${NC}"
+        else
+            box_row "  ${DIM}Следующий шаг: node-mgr auto-deploy (или node-mgr install -> [1])${NC}"
+        fi
+    fi
+    box_bottom
+    echo
+}
+
+# ═══════════════════════════════════════════════════════════════════
+#  ДИАГНОСТИКА СЕТИ И БЕЗОПАСНОСТИ (CENSOR, GEO, IPQUALITY, DOCTOR)
+# ═══════════════════════════════════════════════════════════════════
+run_censorcheck() {
+    _init_env
+    print_header "CENSORCHECK — ДИАГНОСТИКА ТСПУ / DPI И ОБРЫВА НА 16 КБ"
+
+    local targets=("$@")
+    local check_hosting=true
+    if [ "${#targets[@]}" -gt 0 ] && [ "${targets[0]}" = "--no-hosting" ]; then
+        check_hosting=false
+        targets=("${targets[@]:1}")
+    fi
+
+    if [ "${#targets[@]}" -eq 0 ]; then
+        targets=(youtube.com googlevideo.com instagram.com x.com discord.com openai.com gemini.google.com claude.ai github.com rutracker.org ntc.party)
+    fi
+
+    local c_ya c_vk
+    c_ya=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 6 "https://ya.ru" 2>/dev/null || echo "000")
+    c_vk=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 6 "https://vk.com" 2>/dev/null || echo "000")
+    log_info "Контроль сети (ya.ru=${c_ya}, vk.com=${c_vk})"
+    if [ "$c_ya" = "000" ] && [ "$c_vk" = "000" ]; then
+        log_error "Недоступны даже ya.ru и vk.com — сломан сам выход в интернет/DNS на сервере."
+        return 1
+    fi
+
+    local tmp_dir; tmp_dir=$(mktemp -d)
+    log_info "Запуск параллельной проверки ${#targets[@]} доменов (DNS + HTTP + TLS + без SNI)..."
+    local d
+    for d in "${targets[@]}"; do
+        (
+            local sys_ip doh_ip http_c https_c nosni_c status
+            sys_ip=$(getent ahostsv4 "$d" 2>/dev/null | awk '{print $1; exit}' || true)
+            doh_ip=$(curl -fsS --max-time 5 -H 'accept: application/dns-json' "https://1.1.1.1/dns-query?name=${d}&type=A" 2>/dev/null | grep -oE '"data":"([0-9]{1,3}\.){3}[0-9]{1,3}"' | head -n1 | cut -d'"' -f4 || true)
+            http_c=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 6 "http://${d}/" 2>/dev/null || echo "000")
+            https_c=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 6 "https://${d}/" 2>/dev/null || echo "000")
+            if [ "$https_c" = "000" ] && [ -n "$doh_ip" ]; then
+                nosni_c=$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 6 "https://${doh_ip}/" 2>/dev/null || echo "000")
+            else
+                nosni_c="-"
+            fi
+
+            if [[ "$https_c" =~ ^[234] ]]; then
+                [ "$https_c" = "451" ] && status="${YELLOW}HTTP 451${NC}" || status="${GREEN}OK (${https_c})${NC}"
+            elif [ -n "$sys_ip" ] && [ -n "$doh_ip" ] && [ "$sys_ip" != "$doh_ip" ] && [[ "$sys_ip" =~ ^(127\.|10\.|192\.168\.|172\.16\.) ]]; then
+                status="${RED}DNS-подмена (${sys_ip} != ${doh_ip})${NC}"
+            elif [ "$https_c" = "000" ] && [ "$http_c" = "000" ] && [ "$nosni_c" != "000" ]; then
+                status="${RED}DPI по SNI (без SNI=${nosni_c})${NC}"
+            elif [ "$https_c" = "000" ] && [ "$nosni_c" = "000" ]; then
+                status="${RED}Блок IP / таймаут${NC}"
+            else
+                status="${YELLOW}Обрыв TLS / ${https_c}${NC}"
+            fi
+            printf '%s\t%s\t%s\t%s\n' "$d" "${sys_ip:-none}" "${doh_ip:-none}" "$status" > "${tmp_dir}/site_${d}"
+        ) &
+    done
+    wait
+
+    box_top "ДОСТУПНОСТЬ САЙТОВ И АНАЛИЗ DPI (ТСПУ)"
+    for d in "${targets[@]}"; do
+        if [ -f "${tmp_dir}/site_${d}" ]; then
+            local sd s_ip d_ip st
+            IFS=$'\t' read -r sd s_ip d_ip st < "${tmp_dir}/site_${d}"
+            printf "  ${GRAPHITE}│${NC}  %-22s %-16s %b\n" "$sd" "${s_ip}" "$st"
+        fi
+    done
+    box_bottom
+
+    if [ "$check_hosting" = true ]; then
+        echo
+        log_info "Тест 16 КБ-обрыва до зарубежных хостингов (скачивание 128 КБ)..."
+        local hostings=(
+            "Hetzner FSN1|https://fsn1-speed.hetzner.com/100MB.bin"
+            "Hetzner HEL1|https://hel1-speed.hetzner.com/100MB.bin"
+            "DigitalOcean AMS2|https://speedtest-ams2.digitalocean.com/10mb.test"
+            "DigitalOcean FRA1|https://speedtest-fra1.digitalocean.com/10mb.test"
+            "OVH Roubaix|https://proof.ovh.net/files/10Mb.dat"
+            "Linode FRA|https://speedtest.frankfurt.linode.com/100MB-frankfurt.bin"
+            "Vultr FRA|https://fra-de-ping.vultr.com/vultr.com.100MB.bin"
+            "DataPacket AMS|https://ams.download.datapacket.com/100mb.bin"
+            "Cloudflare|https://speed.cloudflare.com/__down?bytes=262144"
+        )
+        local idx=0 h
+        for h in "${hostings[@]}"; do
+            (
+                local h_name="${h%%|*}" h_url="${h#*|}" res dl_bytes t_tot h_code
+                res=$(curl -sS -r 0-131071 --connect-timeout 4 --max-time 8 -o /dev/null -w '%{http_code}|%{size_download}|%{time_total}' "$h_url" 2>/dev/null || echo "000|0|0")
+                IFS='|' read -r h_code dl_bytes t_tot <<<"$res"
+                local kb=$(( dl_bytes / 1024 ))
+                printf '%s\t%s\t%s\t%s\n' "$h_name" "$h_code" "$kb" "$t_tot" > "${tmp_dir}/h_${idx}"
+            ) &
+            idx=$((idx + 1))
+        done
+        wait
+
+        box_top "ТЕСТ 16 КБ-ОБРЫВА ДО ЗАРУБЕЖНЫХ ХОСТИНГОВ"
+        local i=0
+        while [ "$i" -lt "${#hostings[@]}" ]; do
+            if [ -f "${tmp_dir}/h_${i}" ]; then
+                local hn hc hkb ht h_stat
+                IFS=$'\t' read -r hn hc hkb ht < "${tmp_dir}/h_${i}"
+                if [ "$hkb" -ge 120 ]; then
+                    h_stat="${GREEN}OK (${hkb} КБ, ${ht}s)${NC}"
+                elif [ "$hkb" -gt 0 ]; then
+                    h_stat="${RED}ОБРЫВ на ~${hkb} КБ (ТСПУ!)${NC}"
+                else
+                    h_stat="${RED}TLS/Connect FAIL (code=${hc})${NC}"
+                fi
+                printf "  ${GRAPHITE}│${NC}  %-22s %b\n" "$hn" "$h_stat"
+            fi
+            i=$((i + 1))
+        done
+        box_bottom
+    fi
+    rm -rf "$tmp_dir"
+    echo
+}
+
+run_geocheck() {
+    _init_env
+    local full_mode="${1:-}"
+    print_header "GEOCHECK — КАК ВИДЯТ ЭТОТ IP СЕРВИСЫ, CDN И ГЕО-БАЗЫ"
+
+    local ip4 ip6 ip_disp
+    ip4=$(curl -4 -sS --max-time 6 https://api.ipify.org 2>/dev/null || echo "$NODE_IP")
+    ip6=$(curl -6 -sS --max-time 4 https://api6.ipify.org 2>/dev/null || true)
+    if [ "$full_mode" = "--full" ]; then
+        ip_disp="$ip4"
+    else
+        ip_disp=$(echo "$ip4" | awk -F. '{if(NF==4) printf "%s.%s.*.*", $1, $2; else print $0}')
+    fi
+    log_info "Проверяемый IPv4: ${ORANGE}${ip_disp}${NC}${ip6:+ | IPv6: доступен}"
+
+    local tmp_dir; tmp_dir=$(mktemp -d)
+    (
+        curl -4 -sS --max-time 8 "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null | grep -E '^(loc|colo)=' | tr '\n' ' ' > "${tmp_dir}/cf" || true
+    ) &
+    (
+        local gl
+        gl=$(curl -4 -sS --max-time 8 -A "Mozilla/5.0" "https://www.youtube.com/" 2>/dev/null | grep -oE '"INNERTUBE_CONTEXT_GL":"[^"]*"' | head -n1 | cut -d'"' -f4 || true)
+        local ggc
+        ggc=$(curl -4 -sS --max-time 6 "https://redirector.googlevideo.com/report_mapping?di=no" 2>/dev/null | head -n1 | tr -d '\r\n' || true)
+        echo "${gl:-?}|${ggc:-?}" > "${tmp_dir}/yt"
+    ) &
+    (
+        local gc; gc=$(curl -4 -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://gemini.google.com/app" 2>/dev/null || echo "000")
+        echo "$gc" > "${tmp_dir}/gemini"
+    ) &
+    (
+        local og; og=$(curl -4 -sS --max-time 8 "https://chat.openai.com/cdn-cgi/trace" 2>/dev/null | awk -F= '/^(loc|colo)=/{printf "%s=%s ", $1, $2}' || true)
+        echo "${og:-?}" > "${tmp_dir}/chatgpt"
+    ) &
+    (
+        local cc; cc=$(curl -4 -sS -o /dev/null -w '%{http_code}' --max-time 8 "https://claude.ai/" 2>/dev/null || echo "000")
+        echo "$cc" > "${tmp_dir}/claude"
+    ) &
+    (
+        local nf; nf=$(curl -4 -sS --max-time 8 "https://api.fast.com/netflix/speedtest/v2?https=true&urlCount=1" 2>/dev/null | grep -oE '"country":"[^"]*"' | head -n1 | cut -d'"' -f4 || true)
+        echo "${nf:-?}" > "${tmp_dir}/netflix"
+    ) &
+    (
+        curl -4 -sS --max-time 8 "https://ipinfo.io/${ip4}/json" 2>/dev/null > "${tmp_dir}/db_ipinfo" || true
+    ) &
+    (
+        curl -4 -sS --max-time 8 "http://ip-api.com/json/${ip4}?fields=countryCode,isp,as,hosting,proxy" 2>/dev/null > "${tmp_dir}/db_ipapi" || true
+    ) &
+    (
+        curl -4 -sS --max-time 8 "https://ipwho.is/${ip4}" 2>/dev/null > "${tmp_dir}/db_ipwho" || true
+    ) &
+    (
+        curl -4 -sS --max-time 8 "https://api.country.is/${ip4}" 2>/dev/null > "${tmp_dir}/db_countryis" || true
+    ) &
+    (
+        curl -4 -sS --max-time 8 "https://get.geojs.io/v1/ip/country.json?ip=${ip4}" 2>/dev/null > "${tmp_dir}/db_geojs" || true
+    ) &
+    (
+        curl -4 -sS --max-time 8 "https://api.ipquery.io/${ip4}" 2>/dev/null > "${tmp_dir}/db_ipquery" || true
+    ) &
+    wait
+
+    local cf_res yt_res gem_c chat_res claude_c nf_res
+    cf_res=$(cat "${tmp_dir}/cf" 2>/dev/null || echo "?")
+    yt_res=$(cat "${tmp_dir}/yt" 2>/dev/null || echo "?|?")
+    gem_c=$(cat "${tmp_dir}/gemini" 2>/dev/null || echo "000")
+    chat_res=$(cat "${tmp_dir}/chatgpt" 2>/dev/null || echo "?")
+    claude_c=$(cat "${tmp_dir}/claude" 2>/dev/null || echo "000")
+    nf_res=$(cat "${tmp_dir}/netflix" 2>/dev/null || echo "?")
+
+    box_top "СЕРВИСЫ И CDN"
+    box_kv "Cloudflare Trace" "${cf_res:-?}"
+    box_kv "YouTube GL / GGC POP" "GL=${yt_res%%|*} | POP=${yt_res#*|}"
+    box_kv "Google Gemini" "HTTP ${gem_c}"
+    box_kv "ChatGPT / OpenAI" "${chat_res:-?}"
+    box_kv "Anthropic Claude" "HTTP ${claude_c}"
+    box_kv "Netflix Fast API" "${nf_res:-?}"
+    box_bottom
+    echo
+
+    local c_ipinfo c_ipapi c_ipwho c_cis c_geojs c_ipq
+    c_ipinfo=$(grep -oE '"country": *"[^"]*"' "${tmp_dir}/db_ipinfo" 2>/dev/null | head -n1 | cut -d'"' -f4 || echo "?")
+    c_ipapi=$(grep -oE '"countryCode": *"[^"]*"' "${tmp_dir}/db_ipapi" 2>/dev/null | head -n1 | cut -d'"' -f4 || echo "?")
+    c_ipwho=$(grep -oE '"country_code": *"[^"]*"' "${tmp_dir}/db_ipwho" 2>/dev/null | head -n1 | cut -d'"' -f4 || echo "?")
+    c_cis=$(grep -oE '"country": *"[^"]*"' "${tmp_dir}/db_countryis" 2>/dev/null | head -n1 | cut -d'"' -f4 || echo "?")
+    c_geojs=$(grep -oE '"country": *"[^"]*"' "${tmp_dir}/db_geojs" 2>/dev/null | head -n1 | cut -d'"' -f4 || echo "?")
+    c_ipq=$(grep -oE '"country_code": *"[^"]*"' "${tmp_dir}/db_ipquery" 2>/dev/null | head -n1 | cut -d'"' -f4 || echo "?")
+
+    box_top "ГЕО-БАЗЫ ДАННЫХ"
+    box_kv "ipinfo.io" "${c_ipinfo:-?}"
+    box_kv "ip-api.com" "${c_ipapi:-?}"
+    box_kv "ipwho.is" "${c_ipwho:-?}"
+    box_kv "country.is" "${c_cis:-?}"
+    box_kv "geojs.io" "${c_geojs:-?}"
+    box_kv "ipquery.io" "${c_ipq:-?}"
+    box_bottom
+
+    rm -rf "$tmp_dir"
+    echo
+}
+
+run_ipquality() {
+    _init_env
+    local target_ip="${1:-}"
+    if [ -z "$target_ip" ]; then
+        target_ip=$(curl -4 -sS --max-time 6 https://api.ipify.org 2>/dev/null || echo "$NODE_IP")
+    fi
+    print_header "IPQUALITY — РЕПУТАЦИЯ И ЧИСТОТА IP (${target_ip})"
+
+    local tmp_dir; tmp_dir=$(mktemp -d)
+    ( curl -sS --max-time 8 "https://ipinfo.io/widget/demo/${target_ip}" > "${tmp_dir}/ipinfo" 2>/dev/null || true ) &
+    ( curl -sS --max-time 8 "http://ip-api.com/json/${target_ip}?fields=status,countryCode,regionName,city,isp,as,mobile,proxy,hosting" > "${tmp_dir}/ipapi" 2>/dev/null || true ) &
+    ( curl -sS --max-time 8 "https://proxycheck.io/v2/${target_ip}?vpn=1&asn=1&risk=1" > "${tmp_dir}/proxycheck" 2>/dev/null || true ) &
+    ( curl -sS --max-time 8 "https://scamalytics.com/ip/${target_ip}" > "${tmp_dir}/scam" 2>/dev/null || true ) &
+    ( curl -sS --max-time 8 "https://api.db-ip.com/v2/free/${target_ip}" > "${tmp_dir}/dbip" 2>/dev/null || true ) &
+    if [ -n "${CFG_ABUSEIPDB_KEY:-}" ]; then
+        ( curl -sS -G --max-time 8 "https://api.abuseipdb.com/api/v2/check" --data-urlencode "ipAddress=${target_ip}" -d "maxAgeInDays=90" -H "Key: ${CFG_ABUSEIPDB_KEY}" -H "Accept: application/json" > "${tmp_dir}/abuse" 2>/dev/null || true ) &
+    fi
+    wait
+
+    python3 - "$target_ip" "$tmp_dir" "${CFG_ABUSEIPDB_KEY:-}" << 'PYEOF'
+import json, os, re, sys
+
+ip, d, has_abuse = sys.argv[1:4]
+def rjson(name):
+    p = os.path.join(d, name)
+    if not os.path.exists(p): return {}
+    try: return json.load(open(p))
+    except Exception: return {}
+
+ipinfo = rjson("ipinfo").get("data", {})
+ipapi = rjson("ipapi")
+pc = rjson("proxycheck").get(ip, {})
+dbip = rjson("dbip")
+abuse = rjson("abuse").get("data", {})
+scam_html = open(os.path.join(d, "scam"), errors="replace").read() if os.path.exists(os.path.join(d, "scam")) else ""
+scam_score = (re.search(r'"score"\s*:\s*"?(\d+)"?', scam_html) or re.search(r'Fraud Score:\s*(\d+)', scam_html))
+scam_risk = re.search(r'"risk"\s*:\s*"([^"]+)"', scam_html)
+
+print(f"  ASN / ISP:        {ipapi.get('as', '?')} | {ipapi.get('isp', '?')}")
+print(f"  Регион / Город:   {ipapi.get('countryCode', dbip.get('countryCode', '?'))} / {ipapi.get('city', dbip.get('city', '?'))}")
+print(f"  Hostname (rDNS):  {ipinfo.get('hostname', '-')}")
+print(f"  Тип (ipinfo/api): {ipinfo.get('asn', {}).get('type', '?')} | hosting={ipapi.get('hosting', '?')} proxy={ipapi.get('proxy', '?')} mobile={ipapi.get('mobile', '?')}")
+print(f"  proxycheck.io:    proxy={pc.get('proxy', '?')} type={pc.get('type', '?')} risk={pc.get('risk', '?')}/100")
+print(f"  Scamalytics:      score={scam_score.group(1) if scam_score else '?'}/100 ({scam_risk.group(1) if scam_risk else '?'})")
+if has_abuse:
+    print(f"  AbuseIPDB:        confidence={abuse.get('abuseConfidenceScore', '?')}% reports={abuse.get('totalReports', '?')} usage={abuse.get('usageType', '?')}")
+else:
+    print("  AbuseIPDB:        ключ не задан (CFG_ABUSEIPDB_KEY)")
+PYEOF
+    rm -rf "$tmp_dir"
+    echo
+}
+
+run_doctor() {
+    _init_env
+    print_header "NODE-MGR DOCTOR — АУДИТ БЕЗОПАСНОСТИ И ПОРТОВ"
+
+    local ssh_p node_p panel_ip
+    ssh_p=$(detect_ssh_port)
+    node_p=$(get_saved_node_port)
+    panel_ip=$(get_saved_panel_ip)
+
+    box_top "АУДИТ ПЕРИМЕТРА И СЛУЖБ"
+
+    # 1. Внешне открытые внутренние/служебные порты
+    local exposed=""
+    local p
+    for p in 3000 5432 6379 8428 3030 9100 9101 40000; do
+        if ss -tlnp 2>/dev/null | grep -E "(\*:${p}|0\.0\.0\.0:${p}|\[::\]:${p})\b" >/dev/null; then
+            exposed="${exposed} ${p}"
+        fi
+    done
+    if [ -n "$exposed" ]; then
+        box_row "${YELLOW}${BOLD}[ WARN ]${NC} Слушают 0.0.0.0 порты:${exposed} (проверьте UFW / DOCKER_GUARD)"
+    else
+        box_row "${GREEN}${BOLD}[ PASS ]${NC} Служебные порты (40000/9100/9101/DB) не торчат наружу"
+    fi
+
+    # 2. Порт API ноды
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+        if ufw status 2>/dev/null | grep -E "${node_p}/tcp.*ALLOW" | grep -qiE "Anywhere|0\.0\.0\.0/0"; then
+            box_row "${RED}${BOLD}[ FAIL ]${NC} Порт API ноды ${node_p}/tcp открыт всему интернету в UFW!"
+        else
+            box_row "${GREEN}${BOLD}[ PASS ]${NC} Порт API ноды ${node_p}/tcp закрыт от интернета (только панель ${panel_ip:-?})"
+        fi
+    else
+        box_row "${RED}${BOLD}[ FAIL ]${NC} UFW не активен — порт ноды ${node_p}/tcp может быть открыт!"
+    fi
+
+    # 3. nftables Щит и DOCKER_GUARD
+    if command -v nft >/dev/null 2>&1 && nft list table inet "$SHIELD_NFT_TABLE" >/dev/null 2>&1; then
+        local c4; c4=$(wc -l < "$SHIELD_DIR/block4.list" 2>/dev/null | tr -d ' ' || echo 0)
+        box_row "${GREEN}${BOLD}[ PASS ]${NC} nftables Щит inet ${SHIELD_NFT_TABLE} активен (${c4} сетей сканеров, DOCKER_GUARD=${CFG_DOCKER_GUARD:-y})"
+    else
+        box_row "${YELLOW}${BOLD}[ WARN ]${NC} nftables Щит (${SHIELD_NFT_TABLE}) не активен (запустите: node-mgr shield apply)"
+    fi
+
+    # 4. SSH Hardening
+    if [ "$ssh_p" = "22" ] || ss -tlnp 2>/dev/null | grep -qE ':22\s'; then
+        box_row "${YELLOW}${BOLD}[ WARN ]${NC} SSH слушает стандартный 22/tcp (после проверки ${NEW_SSH_PORT:-52122} закройте 22)"
+    else
+        box_row "${GREEN}${BOLD}[ PASS ]${NC} SSH работает на нестандартном порту ${ssh_p}/tcp (22/tcp закрыт)"
+    fi
+
+    if grep -qiE '^[[:space:]]*PasswordAuthentication[[:space:]]+no' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null; then
+        box_row "${GREEN}${BOLD}[ PASS ]${NC} SSH PasswordAuthentication отключён (только ключи)"
+    else
+        box_row "${YELLOW}${BOLD}[ WARN ]${NC} Включён вход по паролю SSH (убедитесь, что используется длинный пароль и Fail2ban)"
+    fi
+
+    # 5. Fail2ban + DISTINCT portscan
+    if systemctl is-active --quiet fail2ban && fail2ban-client ping >/dev/null 2>&1; then
+        local jl; jl=$(fail2ban-client status 2>/dev/null | awk -F'Jail list:' '/Jail list:/ {gsub(/^[ \t]+/, "", $2); print $2}')
+        box_row "${GREEN}${BOLD}[ PASS ]${NC} Fail2ban активен (jails: ${jl:-?})"
+    else
+        box_row "${RED}${BOLD}[ FAIL ]${NC} Fail2ban не запущен!"
+    fi
+
+    # 6. Reality / TLS-in-TLS check
+    if [ -f "$API_STATE_FILE" ]; then
+        local role; role=$(get_saved_node_role)
+        box_row "${GREEN}${BOLD}[ PASS ]${NC} Роль: ${role} | L4 Vision + Reality + XHTTP Reality (:443)"
+    fi
+
+    box_bottom
+    echo
+}
+
+run_node_port_resync() {
+    _init_env
+    local arg="${1:-}"
+    print_header "REMNAWAVE NODE-PORT & RE-SYNC INBOUND UUID"
+
+    if [ ! -f "$API_STATE_FILE" ]; then
+        log_error "Файл состояния ${API_STATE_FILE} не найден — эта нода не развёртывалась через API."
+        return 1
+    fi
+    load_config_file "$API_STATE_FILE" 2>/dev/null || true
+    NON_INTERACTIVE=false
+
+    if [ -z "${REMNAWAVE_API_URL:-}" ] || [ -z "${REMNAWAVE_API_TOKEN:-}" ]; then
+        prompt_input "URL панели Remnawave" REMNAWAVE_API_URL "${REMNAWAVE_API_URL:-}" || return $?
+        prompt_input "API Bearer токен" REMNAWAVE_API_TOKEN "" "1" || return $?
+    fi
+
+    local profile_uuid="${PROFILE_UUID:-}" node_uuid="${NODE_UUID:-}"
+    [ -n "$profile_uuid" ] || { log_error "PROFILE_UUID не найден в ${API_STATE_FILE}"; return 1; }
+
+    local mode_port=""
+    if [ "$arg" = "--resync" ]; then
+        mode_port=""
+    elif [[ "$arg" =~ ^[0-9]+$ ]]; then
+        mode_port="$arg"
+    else
+        echo -e "    ${ORANGE}1)${NC} Только пересинхронизировать UUID инбаундов (--resync: профиль -> нода -> хосты -> squad)"
+        echo -e "    ${ORANGE}2)${NC} Сменить внешний порт хостов/Caddy L4 + пересинхронизировать панель"
+        echo -e "    ${ORANGE}0)${NC} ${GRAPHITE}Назад${NC}"
+        local pc=""
+        prompt_choice "Выбор [1-2, 0=Назад, Enter=1]: " 2 pc "1" || return $?
+        if [ "$pc" = "2" ]; then
+            while true; do
+                prompt_input "Новый внешний порт [443/8443/1025-65535]" mode_port "8443" || return $?
+                [[ "$mode_port" =~ ^[0-9]+$ ]] && [ "$mode_port" -ge 1 ] && [ "$mode_port" -le 65535 ] && break
+                log_warning "Укажите корректный порт 1..65535."
+            done
+        fi
+    fi
+
+    if [ -n "$mode_port" ] && [ "$mode_port" != "443" ]; then
+        if command -v ufw >/dev/null 2>&1; then
+            ufw allow "${mode_port}/tcp" comment 'Xray Custom Port' >/dev/null 2>&1 || true
+        fi
+        if [ -f "$CADDY_DIR/Caddyfile" ] && grep -q '0.0.0.0:443' "$CADDY_DIR/Caddyfile"; then
+            cp -a "$CADDY_DIR/Caddyfile" "$CADDY_DIR/Caddyfile.bak.$(date +%s)"
+            sed -i "s|0\.0\.0\.0:443|0.0.0.0:${mode_port}|g" "$CADDY_DIR/Caddyfile"
+            docker restart "$CADDY_CONTAINER_NAME" >/dev/null 2>&1 || true
+            log_success "Caddy L4 переключён на порт ${mode_port}/tcp"
+        fi
+    fi
+
+    log_info "Читаем профиль ${profile_uuid} и отправляем PATCH..."
+    local prof_resp cfg_json patch_payload patch_resp
+    prof_resp=$(remnawave_api_request GET "/api/config-profiles/${profile_uuid}") || return 1
+    cfg_json=$(jq -c '.response.config' <<<"$prof_resp")
+    local prof_name; prof_name=$(jq -r '.response.name' <<<"$prof_resp")
+
+    patch_payload=$(jq -n --arg uuid "$profile_uuid" --arg name "$prof_name" --argjson cfg "$cfg_json" '{uuid:$uuid, name:$name, config:$cfg}')
+    patch_resp=$(remnawave_api_request PATCH "/api/config-profiles" "$patch_payload") || return 1
+
+    local new_v_uuid new_x_uuid
+    new_v_uuid=$(jq -r '.response.inbounds[] | select(.tag | test("REALITY")) | .uuid' <<<"$patch_resp" | head -n1)
+    new_x_uuid=$(jq -r '.response.inbounds[] | select(.tag | test("XHTTP")) | .uuid' <<<"$patch_resp" | head -n1)
+
+    if [ -n "$node_uuid" ] && [ -n "$new_v_uuid" ]; then
+        local ib_arr
+        ib_arr=$(jq -cn --arg v "$new_v_uuid" --arg x "$new_x_uuid" '[ $v, ($x | select(. != "")) ]')
+        local n_pay; n_pay=$(jq -n --arg nu "$node_uuid" --arg pu "$profile_uuid" --argjson ib "$ib_arr" '{uuid:$nu, configProfile:{activeConfigProfileUuid:$pu, activeInbounds:$ib}}')
+        remnawave_api_request PATCH "/api/nodes" "$n_pay" >/dev/null && log_success "Нода перепривязана к новым inbound UUID"
+    fi
+
+    local hosts_resp h_uuid h_addr target_ib
+    hosts_resp=$(remnawave_api_request GET "/api/hosts") || return 1
+    local old_v_uuid="${INBOUND_UUID:-}" old_x_uuid="${XHTTP_INBOUND_UUID:-}"
+    while IFS=$'\t' read -r h_uuid h_addr h_ib; do
+        [ -n "$h_uuid" ] || continue
+        target_ib=""
+        if [ "$h_ib" = "$old_v_uuid" ] || [ "$h_addr" = "${SELF_STEAL_DOMAIN:-}" ]; then
+            target_ib="$new_v_uuid"
+        elif [ "$h_ib" = "$old_x_uuid" ] || [ "$h_addr" = "${XHTTP_STEAL_DOMAIN:-}" ]; then
+            target_ib="$new_x_uuid"
+        fi
+        if [ -n "$target_ib" ]; then
+            local hp
+            if [ -n "$mode_port" ]; then
+                hp=$(jq -n --arg u "$h_uuid" --arg pu "$profile_uuid" --arg iu "$target_ib" --argjson pt "$mode_port" '{uuid:$u, port:$pt, inbound:{configProfileUuid:$pu, configProfileInboundUuid:$iu}}')
+            else
+                hp=$(jq -n --arg u "$h_uuid" --arg pu "$profile_uuid" --arg iu "$target_ib" '{uuid:$u, inbound:{configProfileUuid:$pu, configProfileInboundUuid:$iu}}')
+            fi
+            remnawave_api_request PATCH "/api/hosts" "$hp" >/dev/null && log_success "Хост ${h_addr} (${h_uuid}) обновлён"
+        fi
+    done < <(jq -r '.response[] | [.uuid, .address, (.inbound.configProfileInboundUuid // "")] | @tsv' <<<"$hosts_resp")
+
+    local sq_resp sq_u sq_ibs
+    sq_resp=$(remnawave_api_request GET "/api/internal-squads") || true
+    while IFS=$'\t' read -r sq_u sq_ibs; do
+        [ -n "$sq_u" ] || continue
+        if echo "$sq_ibs" | grep -qE "(${old_v_uuid:-NONE}|${old_x_uuid:-NONE})"; then
+            local updated_ibs
+            updated_ibs=$(jq -cn --argjson cur "$sq_ibs" --arg ov "$old_v_uuid" --arg ox "$old_x_uuid" --arg nv "$new_v_uuid" --arg nx "$new_x_uuid" '
+                [ $cur[] | if . == $ov then $nv elif . == $ox then $nx else . end ] | unique
+            ')
+            local sqp; sqp=$(jq -n --arg u "$sq_u" --argjson ib "$updated_ibs" '{uuid:$u, inbounds:$ib}')
+            remnawave_api_request PATCH "/api/internal-squads" "$sqp" >/dev/null && log_success "Squad ${sq_u} перепривязан"
+        fi
+    done < <(jq -r '.response.internalSquads[] | [.uuid, ([.inbounds[].uuid] | @json)] | @tsv' <<<"$sq_resp" 2>/dev/null)
+
+    [ -n "$new_v_uuid" ] && sed -i "s|^INBOUND_UUID=.*|INBOUND_UUID=\"${new_v_uuid}\"|" "$API_STATE_FILE" 2>/dev/null || true
+    [ -n "$new_x_uuid" ] && sed -i "s|^XHTTP_INBOUND_UUID=.*|XHTTP_INBOUND_UUID=\"${new_x_uuid}\"|" "$API_STATE_FILE" 2>/dev/null || true
+    log_success "Перепривязка UUID завершена без простоя."
+}
+
+run_rw_update() {
+    _init_env
+    print_header "БЕЗОПАСНОЕ ОБНОВЛЕНИЕ REMNANODE (ТОЛЬКО ПРИ НОВОМ DIGEST)"
+
+    if [ ! -f "$REMNANODE_DIR/docker-compose.yml" ]; then
+        log_error "Remnanode не найден в ${REMNANODE_DIR}."
+        return 1
+    fi
+
+    local before_id after_id
+    before_id=$(docker inspect -f '{{.Image}}' remnanode 2>/dev/null || echo "none")
+    log_info "Текущий image ID: ${before_id:0:19}"
+    docker compose --project-directory "$REMNANODE_DIR" pull
+
+    local img_name
+    img_name=$(docker inspect -f '{{.Config.Image}}' remnanode 2>/dev/null || echo "remnawave/node:latest")
+    after_id=$(docker image inspect -f '{{.Id}}' "$img_name" 2>/dev/null || echo "none")
+
+    if [ "$before_id" = "$after_id" ] && [ "$before_id" != "none" ]; then
+        log_success "У вас уже самая свежая версия Remnanode — перезапуск не требуется."
+        return 0
+    fi
+
+    log_info "Найден новый образ (${after_id:0:19}), пересоздаём контейнер..."
+    docker compose --project-directory "$REMNANODE_DIR" up -d --remove-orphans
+    if check_container_health "remnanode" 30; then
+        local xv; xv=$(docker exec remnanode xray version 2>/dev/null | head -n1 || echo "?")
+        log_success "Remnanode обновлён и работает (${xv})"
+    else
+        log_warning "Контейнер перезапущен, проверьте логи: node-mgr logs node"
+    fi
 }
 
 run_protect() {
@@ -5352,7 +6797,7 @@ dry_run() {
     box_kv "Remnawave API URL" "${REMNAWAVE_API_URL:-не задан (интерактивный запрос)}"
     box_kv "Домен Vision (:10443)" "${SELF_STEAL_DOMAIN:-$(get_saved_caddy_domain)} -> Selfsteal 127.0.0.1:${SELF_STEAL_PORT}"
     box_kv "Роль сервера" "$([ "${CFG_NODE_ROLE:-exit}" = "relay" ] && echo "РФ-мост / Relay (-> ${RELAY_EXIT_ADDRESS:-?}:${RELAY_EXIT_PORT:-443}, YouTube DIRECT=${CFG_RELAY_YOUTUBE_DIRECT:-y})" || echo "Exit Node (зарубежная нода + WARP для всех ИИ)")"
-    box_kv "Домен XHTTP TLS (:10444)" "${XHTTP_STEAL_DOMAIN:-$(get_saved_xhttp_domain)} (path: ${XHTTP_PATH:-auto}, CDN=${CFG_XHTTP_CDN:-y}, certs: /certs:ro)"
+    box_kv "Домен XHTTP Reality (:10444)" "${XHTTP_STEAL_DOMAIN:-$(get_saved_xhttp_domain)} (path: ${XHTTP_PATH:-auto}, mode=stream-one)"
     box_kv "Анти-детект (DPI/uTLS)" "fp=${CFG_FINGERPRINT:-randomized} | maxTimeDiff=300s | xPadding=100-1000 | rejectUnknownSni=true"
     box_kv "WARP AI Outbound" "CFG_ENABLE_WARP=${CFG_ENABLE_WARP:-y} (Gemini + OpenAI -> WireGuard WARP)"
     box_kv "Метод выпуска SSL" "$([ "${CFG_CERT_TYPE:-1}" = "2" ] && echo "Cloudflare DNS-01" || echo "Let's Encrypt HTTP-01 (:80)")"
@@ -5373,7 +6818,12 @@ run_api_auto_deploy() {
     print_header "АВТОМАТИЧЕСКОЕ РАЗВЕРТЫВАНИЕ ЧЕРЕЗ REMNAWAVE API [1/8 .. 8/8]"
 
     if ! check_disk_space 500 "/opt"; then
-        if ! prompt_yn "Продолжить? (y/n): " "n"; then exit 1; fi
+        local yn_rc=0
+        prompt_yn "Продолжить? (y/n)" "n" || yn_rc=$?
+        if [ "$yn_rc" -ne 0 ]; then
+            [ "${NON_INTERACTIVE:-false}" = true ] && exit 1
+            return "$RC_CANCEL"
+        fi
     fi
 
     ensure_package_manager_available
@@ -5381,7 +6831,13 @@ run_api_auto_deploy() {
 
     echo -e "\n  ${ORANGE}${BOLD}[1/8] Проверка утилит (curl, jq, openssl, ethtool) и сбор параметров API${NC}"
     install_base_utilities
-    collect_api_inputs
+    local rc=0
+    collect_api_inputs || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        restore_auto_updates
+        _RESTORE_AUTO_UPDATES=false
+        return "$rc"
+    fi
 
     echo -e "\n  ${ORANGE}${BOLD}[2/8] Highload-оптимизация ядра, RPS/XPS, NIC и лимитов${NC}"
     run_optimize "--all"
@@ -5391,11 +6847,20 @@ run_api_auto_deploy() {
         STATUS_DOCKER="установлен"
     else
         STATUS_DOCKER="ошибка"
-        exit 1
+        restore_auto_updates
+        _RESTORE_AUTO_UPDATES=false
+        [ "${NON_INTERACTIVE:-false}" = true ] && exit 1
+        return 1
     fi
 
     echo -e "\n  ${ORANGE}${BOLD}[4/8] Развертывание Caddy L4 Selfsteal (/opt/selfsteel) и выпуск SSL${NC}"
-    install_caddy_selfsteal
+    rc=0
+    install_caddy_selfsteal || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        restore_auto_updates
+        _RESTORE_AUTO_UPDATES=false
+        return "$rc"
+    fi
 
     echo -e "\n  ${ORANGE}${BOLD}[5/8] Автоматическое создание Профиля (Vision + XHTTP + WARP), Ноды и Хостов по API${NC}"
     automate_remnawave_api
@@ -5412,8 +6877,8 @@ run_api_auto_deploy() {
     fi
 
     echo -e "\n  ${ORANGE}${BOLD}[8/8] Изоляция периметра UFW и запуск Fail2ban${NC}"
-    setup_ufw
-    install_fail2ban
+    setup_ufw || true
+    install_fail2ban || true
 
     restore_auto_updates
     _RESTORE_AUTO_UPDATES=false
@@ -5424,24 +6889,30 @@ run_full_install() {
     _init_env
     if [ -n "${REMNAWAVE_API_TOKEN:-}" ] && [ -n "${REMNAWAVE_API_URL:-}" ]; then
         run_api_auto_deploy
-        return 0
+        return $?
     fi
 
     print_header "ВЫБОР РЕЖИМА ПОЛНОЙ УСТАНОВКИ УЗЛА"
-    echo -e "    ${ORANGE}${BOLD}[1]${NC} ${WHITE}Автоматическая регистрация через Remnawave API${NC} ${DIM}(Caddy L4 + Reality Vision + XHTTP TLS + WARP)${NC}"
+    echo -e "    ${ORANGE}${BOLD}[1]${NC} ${WHITE}Автоматическая регистрация через Remnawave API${NC} ${DIM}(Caddy L4 + Reality Vision + XHTTP Reality + WARP)${NC}"
     echo -e "    ${ORANGE}${BOLD}[2]${NC} ${WHITE}Ручная установка по готовому SECRET_KEY${NC}       ${DIM}(Классический режим + опции NetBird/Monitoring)${NC}"
+    echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад в главное меню${NC}"
     echo
     local mode_c="1"
-    prompt_choice "Выберите режим [1-2, Enter=1]: " 2 mode_c "1"
+    prompt_choice "Выберите режим [1-2, 0=Назад, Enter=1]: " 2 mode_c "1" || return $?
 
     if [ "$mode_c" = "1" ]; then
         run_api_auto_deploy
-        return 0
+        return $?
     fi
 
     print_header "КЛАССИЧЕСКАЯ УСТАНОВКА УЗЛА [1/8 .. 8/8]"
     if ! check_disk_space 500 "/opt"; then
-        if ! prompt_yn "Продолжить? (y/n): " "n"; then exit 1; fi
+        local yn_rc=0
+        prompt_yn "Продолжить? (y/n)" "n" || yn_rc=$?
+        if [ "$yn_rc" -ne 0 ]; then
+            [ "${NON_INTERACTIVE:-false}" = true ] && exit 1
+            return "$RC_CANCEL"
+        fi
     fi
     ensure_package_manager_available
     _RESTORE_AUTO_UPDATES=true
@@ -5455,14 +6926,28 @@ run_full_install() {
         STATUS_DOCKER="установлен"
     else
         STATUS_DOCKER="ошибка"
-        exit 1
+        restore_auto_updates
+        _RESTORE_AUTO_UPDATES=false
+        [ "${NON_INTERACTIVE:-false}" = true ] && exit 1
+        return 1
     fi
 
+    local rc=0
     echo -e "\n  ${ORANGE}${BOLD}[3/8] Установка Caddy Selfsteal (/opt/selfsteel)${NC}"
-    install_caddy_selfsteal
+    install_caddy_selfsteal || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        restore_auto_updates
+        _RESTORE_AUTO_UPDATES=false
+        return "$rc"
+    fi
 
     echo -e "\n  ${ORANGE}${BOLD}[4/8] Установка RemnawaveNode (/opt/remnanode)${NC}"
-    install_remnanode_manual
+    install_remnanode_manual || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        restore_auto_updates
+        _RESTORE_AUTO_UPDATES=false
+        return "$rc"
+    fi
 
     echo -e "\n  ${ORANGE}${BOLD}[5/8] Установка NetBird Mesh VPN (опционально)${NC}"
     install_netbird || true
@@ -5471,10 +6956,10 @@ run_full_install() {
     install_monitoring || true
 
     echo -e "\n  ${ORANGE}${BOLD}[7/8] Настройка UFW Firewall (Strict Panel ACL)${NC}"
-    setup_ufw
+    setup_ufw || true
 
     echo -e "\n  ${ORANGE}${BOLD}[8/8] Установка и запуск Fail2ban${NC}"
-    install_fail2ban
+    install_fail2ban || true
 
     restore_auto_updates
     _RESTORE_AUTO_UPDATES=false
@@ -5483,49 +6968,53 @@ run_full_install() {
 
 run_selective_install() {
     _init_env
-    print_header "ВЫБОРОЧНАЯ УСТАНОВКА / ПОЧИНКА МОДУЛЕЙ"
-    echo -e "    ${ORANGE}${BOLD}[1]${NC} Оптимизация ядра (sysctl/BBR/sch_cake/FD/RPS+XPS/NIC/MSS/journald)"
-    echo -e "    ${ORANGE}${BOLD}[2]${NC} Docker Engine & Compose v2"
-    echo -e "    ${ORANGE}${BOLD}[3]${NC} Caddy L4 Selfsteal (/opt/selfsteel + /opt/html, HTTP-01 или Cloudflare DNS-01)"
-    echo -e "    ${ORANGE}${BOLD}[4]${NC} Регистрация через Remnawave API (Vision + XHTTP TLS + WARP) + Remnanode"
-    echo -e "    ${ORANGE}${BOLD}[5]${NC} Ручная установка Remnanode (по SECRET_KEY)"
-    echo -e "    ${ORANGE}${BOLD}[6]${NC} UFW Firewall (доступ к порту ноды только с IP панели)"
-    echo -e "    ${ORANGE}${BOLD}[7]${NC} Fail2ban (sshd + caddy-status + portscan)"
-    echo -e "    ${ORANGE}${BOLD}[8]${NC} NetBird Mesh VPN (установка и подключение по Setup Key)"
-    echo -e "    ${ORANGE}${BOLD}[9]${NC} Стек мониторинга (cAdvisor + Node Exporter + vmagent)"
-    echo -e "    ${ORANGE}${BOLD}[10]${NC} Генератор защитных профилей (nftables + sshd hardening в ${PROTECT_OUT_DIR})"
-    echo -e "    ${ORANGE}${BOLD}[11]${NC} Smart Traffic Shaper (CAKE dual-srchost для честного деления канала)"
-    echo -e "    ${ORANGE}${BOLD}[12]${NC} Cloudflare WARP WireGuard (авто-регистрация для Gemini + OpenAI)"
-    echo
+    while true; do
+        print_header "ВЫБОРОЧНАЯ УСТАНОВКА / ПОЧИНКА МОДУЛЕЙ"
+        echo -e "    ${ORANGE}${BOLD}[1]${NC} Оптимизация ядра (sysctl/BBR/sch_cake/FD/RPS+XPS/NIC/MSS/journald)"
+        echo -e "    ${ORANGE}${BOLD}[2]${NC} Docker Engine & Compose v2"
+        echo -e "    ${ORANGE}${BOLD}[3]${NC} Caddy L4 Selfsteal (/opt/selfsteel + /opt/html, HTTP-01 или Cloudflare DNS-01)"
+        echo -e "    ${ORANGE}${BOLD}[4]${NC} Регистрация через Remnawave API (Vision + XHTTP Reality + WARP) + Remnanode"
+        echo -e "    ${ORANGE}${BOLD}[5]${NC} Ручная установка Remnanode (по SECRET_KEY)"
+        echo -e "    ${ORANGE}${BOLD}[6]${NC} UFW Firewall (доступ к порту ноды только с IP панели)"
+        echo -e "    ${ORANGE}${BOLD}[7]${NC} Fail2ban (sshd + DISTINCT portscan + Telegram)"
+        echo -e "    ${ORANGE}${BOLD}[8]${NC} NetBird Mesh VPN (установка и подключение по Setup Key)"
+        echo -e "    ${ORANGE}${BOLD}[9]${NC} Стек мониторинга (cAdvisor + Node Exporter + vmagent)"
+        echo -e "   ${ORANGE}${BOLD}[10]${NC} nftables Щит от сканеров (antiscanner + skipa + STEALTH_ICMP + DOCKER_GUARD)"
+        echo -e "   ${ORANGE}${BOLD}[11]${NC} Smart Traffic Shaper (CAKE dual-srchost для честного деления канала)"
+        echo -e "   ${ORANGE}${BOLD}[12]${NC} Cloudflare WARP WireGuard (авто-регистрация для Gemini + OpenAI)"
+        echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад в меню${NC}"
+        echo
 
-    local selection_raw
-    read -p "  ${ORANGE}>${NC} Номера через пробел [1-12]: " -r selection_raw
-    if [ -z "$selection_raw" ]; then return 0; fi
+        local selection_raw=""
+        prompt_input "Номера через пробел [1-12, 0=Назад]" selection_raw || return $?
+        if [ -z "$selection_raw" ]; then return "$RC_CANCEL"; fi
 
-    ensure_package_manager_available
-    _RESTORE_AUTO_UPDATES=true
-    install_base_utilities
+        ensure_package_manager_available
+        _RESTORE_AUTO_UPDATES=true
+        install_base_utilities
 
-    for c in $selection_raw; do
-        case "$c" in
-            1) run_optimize "--all" ;;
-            2) if install_docker && check_docker_compose; then STATUS_DOCKER="установлен"; fi ;;
-            3) install_caddy_selfsteal ;;
-            4) collect_api_inputs && automate_remnawave_api && deploy_remnanode_container "$CFG_NODE_PORT" "$CFG_SECRET_KEY" "$CFG_PANEL_IP" ;;
-            5) install_remnanode_manual ;;
-            6) setup_ufw ;;
-            7) install_fail2ban ;;
-            8) install_netbird ;;
-            9) install_monitoring ;;
-            10) run_protect ;;
-            11) opt_shaper ;;
-            12) configure_warp_routing ;;
-        esac
+        for c in $selection_raw; do
+            case "$c" in
+                1) run_optimize "--all" || true ;;
+                2) if install_docker && check_docker_compose; then STATUS_DOCKER="установлен"; fi ;;
+                3) install_caddy_selfsteal || true ;;
+                4) collect_api_inputs && automate_remnawave_api && deploy_remnanode_container "$CFG_NODE_PORT" "$CFG_SECRET_KEY" "$CFG_PANEL_IP" || true ;;
+                5) install_remnanode_manual || true ;;
+                6) setup_ufw || true ;;
+                7) install_fail2ban || true ;;
+                8) install_netbird || true ;;
+                9) install_monitoring || true ;;
+                10) apply_nft_shield || true ;;
+                11) opt_shaper || true ;;
+                12) configure_warp_routing || true ;;
+            esac
+        done
+
+        restore_auto_updates
+        _RESTORE_AUTO_UPDATES=false
+        show_installation_summary
+        return 0
     done
-
-    restore_auto_updates
-    _RESTORE_AUTO_UPDATES=false
-    show_installation_summary
 }
 
 # ═══════════════════════════════════════════════════════════════════
@@ -5553,8 +7042,14 @@ show_logs() {
         f2b|fail2ban)
             journalctl -u fail2ban -n 100 -f
             ;;
+        portscan)
+            journalctl -u node-mgr-portscan -n 100 -f
+            ;;
+        shield|drop)
+            journalctl -k -n 100 -f | grep --line-buffered -E 'liss-drop|UFW BLOCK|PORTSCAN_DISTINCT'
+            ;;
         *)
-            log_error "Использование: node-mgr logs {node|caddy|warp|monitoring|f2b}"
+            log_error "Использование: node-mgr logs {node|caddy|warp|monitoring|f2b|portscan|shield}"
             ;;
     esac
 }
@@ -5609,7 +7104,7 @@ show_status() {
     box_kv "SSH порт" "${ssh_p}/tcp"
     box_kv "IP Панели (UFW ACL)" "${panel_ip:-не привязан} -> порт ${node_p}/tcp"
     box_kv "L4 Vision (:10443)" "${caddy_dom:-не настроен} (Selfsteal 127.0.0.1:${caddy_p})"
-    box_kv "L4 XHTTP TLS (:10444)" "${xhttp_dom:-не настроен} (path: ${xhttp_p}, CDN=$(get_saved_xhttp_cdn), /certs:ro)"
+    box_kv "L4 XHTTP Reality (:10444)" "${xhttp_dom:-не настроен} (path: ${xhttp_p}, mode=stream-one)"
     local w_status_str="не запущен"
     if is_container_running "$WARP_CONTAINER_NAME"; then
         w_status_str="SOCKS5 127.0.0.1:${WARP_SOCKS_PORT:-$DEFAULT_WARP_SOCKS_PORT} (${WARP_CONTAINER_NAME})"
@@ -5669,6 +7164,13 @@ show_status() {
         box_row "${YELLOW}${BOLD}[ INACTIVE]${NC} UFW Firewall"
     fi
 
+    if command -v nft >/dev/null 2>&1 && nft list table inet "$SHIELD_NFT_TABLE" >/dev/null 2>&1; then
+        local c4; c4=$(wc -l < "$SHIELD_DIR/block4.list" 2>/dev/null | tr -d ' ' || echo 0)
+        box_row "${GREEN}${BOLD}[ SHIELD  ]${NC} nftables Щит (${SHIELD_NFT_TABLE}: ${c4} сетей, BAN_SCOPE=${CFG_BAN_SCOPE})"
+    else
+        box_row "${GRAPHITE}[ NOT SET ]${NC} nftables Щит сканеров (node-mgr shield apply)"
+    fi
+
     if command -v fail2ban-client >/dev/null 2>&1 && systemctl is-active --quiet fail2ban && fail2ban-client ping >/dev/null 2>&1; then
         local jl
         jl=$(fail2ban-client status 2>/dev/null | awk -F'Jail list:' '/Jail list:/ {gsub(/^[ \t]+/, "", $2); print $2}')
@@ -5682,7 +7184,7 @@ show_status() {
 
 show_installation_summary() {
     echo
-    box_top "ИТОГИ РАЗВЕРТЫВАНИЯ УЗЛА LISSVPN (CADDY L4 + XHTTP TLS + WARP)"
+    box_top "ИТОГИ РАЗВЕРТЫВАНИЯ УЗЛА LISSVPN (CADDY L4 + XHTTP REALITY + WARP)"
     box_kv "Сетевой стек Highload" "$STATUS_NETWORK"
     box_kv "Docker Engine" "$STATUS_DOCKER"
     box_kv "Caddy L4 Selfsteal" "$STATUS_CADDY ($(get_saved_caddy_domain) / $(get_saved_xhttp_domain) -> :$(get_saved_caddy_port))"
@@ -5762,8 +7264,7 @@ NODE_ADDRESS="${NODE_ADDRESS:-$NODE_IP}"
 SELF_STEAL_DOMAIN="$(get_saved_caddy_domain)"
 XHTTP_STEAL_DOMAIN="$(get_saved_xhttp_domain)"
 XHTTP_PATH="$(get_saved_xhttp_path)"
-CFG_XHTTP_CDN="$(get_saved_xhttp_cdn)"
-CFG_FINGERPRINT="${CFG_FINGERPRINT:-randomized}"
+CFG_FINGERPRINT="${CFG_FINGERPRINT:-chrome}"
 CFG_HOST_TAG="${CFG_HOST_TAG}"
 CFG_HOST_HIDDEN="${CFG_HOST_HIDDEN:-n}"
 CFG_NODE_ROLE="$(get_saved_node_role)"
@@ -5794,6 +7295,14 @@ CFG_NETBIRD_SETUP_KEY="${CFG_NETBIRD_SETUP_KEY}"
 CFG_INSTALL_MONITORING="$([ -d "$MONITORING_DIR" ] && echo "y" || echo "n")"
 CFG_INSTANCE_NAME="${CFG_INSTANCE_NAME:-$(hostname)}"
 CFG_GRAFANA_IP="${DETAIL_GRAFANA_IP:-$CFG_GRAFANA_IP}"
+CFG_STEALTH_ICMP="${CFG_STEALTH_ICMP:-y}"
+CFG_DOCKER_GUARD="${CFG_DOCKER_GUARD:-y}"
+CFG_BAN_SCOPE="${CFG_BAN_SCOPE:-except-xray}"
+CFG_BLOCKLISTS="${CFG_BLOCKLISTS:-antiscanner skipa}"
+CFG_TRUSTED_IPS="${CFG_TRUSTED_IPS:-}"
+CFG_TG_BOT_TOKEN="${CFG_TG_BOT_TOKEN:-}"
+CFG_TG_CHAT_ID="${CFG_TG_CHAT_ID:-}"
+CFG_ABUSEIPDB_KEY="${CFG_ABUSEIPDB_KEY:-}"
 EOF
     chmod 600 "$output"
     umask 022
@@ -5803,10 +7312,11 @@ EOF
 uninstall_all() {
     _init_env
     print_header "ПОЛНОЕ УДАЛЕНИЕ КОМПОНЕНТОВ УЗЛА"
-    read -p "  ${ORANGE}>${NC} Введите 'YES' для подтверждения удаления: " -r confirm
+    local confirm=""
+    prompt_input "Введите 'YES' для подтверждения удаления" confirm || return $?
     if [ "$confirm" != "YES" ]; then
-        log_info "Отменено."
-        return 0
+        log_info "Отменено — возврат в меню."
+        return "$RC_CANCEL"
     fi
 
     if [ -f "$REMNANODE_DIR/docker-compose.yml" ]; then
@@ -5826,13 +7336,22 @@ uninstall_all() {
     if systemctl is-active --quiet portscan-detect.service 2>/dev/null; then
         systemctl disable --now portscan-detect.service 2>/dev/null || true
     fi
-    rm -f /etc/systemd/system/portscan-detect.service
+    if systemctl is-active --quiet node-mgr-portscan.service 2>/dev/null; then
+        systemctl disable --now node-mgr-portscan.service 2>/dev/null || true
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet "$SHIELD_NFT_TABLE" 2>/dev/null || true
+    fi
+    systemctl disable --now node-mgr-shield.service node-mgr-blocklists.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/portscan-detect.service /etc/systemd/system/node-mgr-portscan.service /etc/systemd/system/node-mgr-shield.service /etc/systemd/system/node-mgr-blocklists.service /etc/systemd/system/node-mgr-blocklists.timer
+    rm -f /usr/local/libexec/node-mgr-portscan-watch.py /usr/local/libexec/node-mgr-tg-ban.sh
 
     run_rollback
-    rm -f /etc/fail2ban/jail.local /etc/fail2ban/filter.d/caddy-status.conf /etc/fail2ban/filter.d/portscan.conf
+    rm -f /etc/fail2ban/jail.local /etc/fail2ban/filter.d/caddy-status.conf /etc/fail2ban/filter.d/portscan.conf /etc/fail2ban/action.d/nft-liss-ban.conf /etc/fail2ban/action.d/telegram-notify.conf
+    systemctl daemon-reload 2>/dev/null || true
     systemctl restart fail2ban 2>/dev/null || true
 
-    rm -rf "$REMNANODE_DIR" "$REMNANODE_DATA_DIR" "$CADDY_DIR" "$CADDY_HTML_DIR" "$WARP_DIR" "$MONITORING_DIR" "$PROTECT_OUT_DIR" /var/log/remnanode /etc/logrotate.d/remnanode
+    rm -rf "$REMNANODE_DIR" "$REMNANODE_DATA_DIR" "$CADDY_DIR" "$CADDY_HTML_DIR" "$WARP_DIR" "$MONITORING_DIR" "$PROTECT_OUT_DIR" "$SHIELD_DIR" "$SHIELD_CONF" /var/log/remnanode /etc/logrotate.d/remnanode
     log_success "Все компоненты узла удалены."
 }
 
@@ -5843,9 +7362,18 @@ show_help() {
   Использование: node-mgr [КОМАНДА] [ОПЦИИ]
 
   Основные команды тулкита (v${SCRIPT_VERSION}):
-    auto-deploy                  Полное авто-развертывание (Caddy L4: Vision + XHTTP TLS + WARP + API)
+    precheck | fit               Первичная проверка VPS (железо, IP-репутация, связность -> вердикт)
+    auto-deploy                  Полное авто-развертывание (Caddy L4: Vision + XHTTP Reality + WARP + API)
     diagnose [-q|--no-net|--json] Диагностика ноды (33 чека, Score 0..100, отчёт, JSON-экспорт)
-    verify                       Сквозной E2E-тест (Caddy L4 :443 -> Vision + XHTTP TLS /certs:ro -> Selfsteal)
+    doctor                       Аудит безопасности и открытых портов (API/Docker/SSH/Shield/TLS-in-TLS)
+    verify                       Сквозной E2E-тест (Caddy L4 :443 -> Vision + XHTTP Reality -> Selfsteal)
+    censor [--no-hosting] [DOM]  CensorCheck: диагностика ТСПУ/DPI и обрыва на 16 КБ до зарубежных хостингов
+    geo [--full]                 GeoCheck: определение страны IP (YouTube GL/GGC, Gemini, ChatGPT, гео-базы)
+    ipquality [IP]               IPQuality: репутация и чистота IP (Scamalytics, proxycheck, ipinfo, AbuseIPDB)
+    shield {apply|status|disable} nftables-щит от сканеров (antiscanner + skipa + DOCKER_GUARD + STEALTH_ICMP)
+    blocklist-update [--quiet]   Обновление блок-листов сканеров в /var/lib/node-mgr/shield
+    node-port [PORT|--resync]    Смена порта и автоматическая перепривязка UUID (профиль/нода/хосты/squad)
+    rw-update                    Безопасное обновление контейнера remnanode (только при новом digest)
     optimize [--all|--from-findings|--zram|--shaper [MBIT]|--sysctl|--rps|--nic|--mss]
                                  Тюнинг ядра, BBR + sch_cake/fq, FD, RPS/XPS, NIC (LRO off), TCPMSS, Zram, Shaper
     shape [MBIT]                 Включить CAKE Traffic Shaper (dual-srchost) для защиты от перегрузки канала
@@ -5854,14 +7382,14 @@ show_help() {
     protect                      Генерация защитных конфигов nftables (anti-DDoS) и sshd hardening
     bbr3                         Установка ядра XanMod с поддержкой BBRv3 (с проверкой релиза и GPG)
     rollback                     Откат всех наложенных оптимизаций
-    status                       Показать состояние узла, контейнеров, WARP, NetBird и мониторинга
-    logs {node|caddy|warp|monitoring|f2b}
-                                 Просмотр логов RemnaNode, Caddy, WARP, Мониторинга или Fail2ban
+    status                       Показать состояние узла, контейнеров, WARP, NetBird, Щита и мониторинга
+    logs {node|caddy|warp|monitoring|f2b|portscan|shield}
+                                 Просмотр логов сервисов и срабатываний защиты
     install                      Установка ноды (с выбором API или ручного режима)
-    selective                    Выборочная установка модулей (включая Caddy L4, WARP, NetBird, Monitoring)
+    selective                    Выборочная установка модулей (включая Caddy L4, WARP, Shield, NetBird, Monitoring)
     netbird                      Установка и подключение NetBird Mesh VPN по Setup Key
     monitoring                   Установка стека мониторинга (cAdvisor + Node Exporter + vmagent)
-    change-template              Смена HTML-шаблона маскировки (/opt/html, 10 шаблонов)
+    change-template              Смена HTML-шаблона маскировки (/opt/html, 11 шаблонов)
     update                       Обновление Docker-образов (RemnaNode, Caddy L4, Monitoring) и NetBird
     self-update                  Обновление самого скрипта node-mgr из GitHub
     export-config [FILE]         Экспорт текущих настроек в конфиг-файл (chmod 600)
@@ -5869,7 +7397,7 @@ show_help() {
     uninstall                    Удаление всех компонентов и откат настроек
     --config FILE                Автоматическая установка по конфиг-файлу
 
-  Переменные окружения для Zero-Touch API деплоя (Caddy L4 + XHTTP TLS + WARP):
+  Переменные окружения для Zero-Touch API деплоя и Щита:
     REMNAWAVE_API_URL="https://panel.example.com"
     REMNAWAVE_API_TOKEN="eyJ..."
     NODE_NAME="NL-Ruby-01"
@@ -5877,122 +7405,258 @@ show_help() {
     SELF_STEAL_DOMAIN="nl1.example.com"
     XHTTP_STEAL_DOMAIN="x-nl1.example.com"
     XHTTP_PATH="/api/v2/telemetry/a1b2c3d4" # по умолчанию генерируется уникальный путь
-    CFG_XHTTP_CDN="y"                       # y = Cloudflare CDN резерв (оранжевое облако, mode: packet-up)
-    CFG_FINGERPRINT="randomized"            # randomized | chrome | firefox | ios
+    CFG_FINGERPRINT="chrome"                # chrome | firefox | ios | randomized
     CFG_HOST_TAG="AUTO"                     # тег хоста для автовыбора/балансера Remnawave (injectHosts)
     CFG_HOST_HIDDEN="n"                     # y = скрыть хост из обычного списка (для selectFrom=HIDDEN)
     SELF_STEAL_PORT="9443"
     CFG_ENABLE_WARP="y"          # y = локальный WARP SOCKS5 (127.0.0.1:40000) для Gemini + всех ИИ
     CFG_NODE_ROLE="exit"         # exit = зарубежная нода | relay = РФ-мост (-> RELAY_EXIT_*)
+    CFG_RELAY_YOUTUBE_DIRECT="n" # n = YouTube через зарубежный WARP без рекламы
     CFG_CERT_TYPE="1"            # 1 = Let's Encrypt HTTP-01 (:80), 2 = Cloudflare DNS-01 (закрывает :80)
     CFG_CLOUDFLARE_TOKEN="..."   # API-токен Cloudflare (при CFG_CERT_TYPE=2)
+    CFG_STEALTH_ICMP="y"         # y = не отвечать на ping
+    CFG_DOCKER_GUARD="y"         # y = блокировать обход UFW опубликованными портами Docker
+    CFG_BAN_SCOPE="except-xray"  # except-xray (CGNAT-safe) | all
 HELP
     echo
 }
 
 # ═══════════════════════════════════════════════════════════════════
-#  Интерактивное меню v4.0
+#  Иерархическое интерактивное меню v5.0 (везде 0 / q = Назад)
 # ═══════════════════════════════════════════════════════════════════
+_menu_exec() {
+    local rc=0
+    "$@" || rc=$?
+    if [ "$rc" -eq "$RC_CANCEL" ]; then
+        return 0
+    fi
+    echo
+    printf "  ${DIM}Нажмите Enter для возврата в меню...${NC}"
+    read -r _ || true
+    return 0
+}
+
+submenu_network_tests() {
+    while true; do
+        print_header "СЕТЕВЫЕ ТЕСТЫ (PRECHECK / CENSOR / GEO / IPQUALITY / L4)"
+        echo -e "    ${ORANGE}${BOLD}[1]${NC} Precheck (подойдёт ли VPS) ${DIM}железо, IP-репутация, связность -> вердикт${NC}"
+        echo -e "    ${ORANGE}${BOLD}[2]${NC} Тест L4/TLS Steal (verify) ${DIM}Caddy L4 :443 -> Vision + XHTTP Reality + WARP${NC}"
+        echo -e "    ${ORANGE}${BOLD}[3]${NC} CensorCheck (ТСПУ / 16 КБ) ${DIM}проверка DPI, DNS-подмены и обрыва зарубежных хостингов${NC}"
+        echo -e "    ${ORANGE}${BOLD}[4]${NC} GeoCheck (страна сервисов) ${DIM}YouTube GL/GGC, Gemini, ChatGPT, Cloudflare, гео-базы${NC}"
+        echo -e "    ${ORANGE}${BOLD}[5]${NC} IPQuality (репутация IP)   ${DIM}Scamalytics, proxycheck, ipinfo, IP2Location, AbuseIPDB${NC}"
+        echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад в главное меню${NC}"
+        echo
+        local sc="" rc=0
+        prompt_choice "Выбор [1-5, 0=Назад]: " 5 sc || rc=$?
+        [ "$rc" -eq "$RC_CANCEL" ] || [ "$sc" = "0" ] && return 0
+        case "$sc" in
+            1) _menu_exec run_precheck ;;
+            2) _menu_exec run_verify_stack ;;
+            3) _menu_exec run_censorcheck ;;
+            4) _menu_exec run_geocheck ;;
+            5)
+                local qip="" qrc=0
+                prompt_input "IP для проверки [Enter = текущий IP сервера]" qip "" "0" "1" || qrc=$?
+                [ "$qrc" -eq "$RC_CANCEL" ] && continue
+                _menu_exec run_ipquality "$qip"
+                ;;
+        esac
+    done
+}
+
+submenu_optimize() {
+    while true; do
+        print_header "ТЮНИНГ ЯДРА И СЕТЕВОГО СТЕКА"
+        echo -e "    ${ORANGE}${BOLD}[1]${NC} Применить всё (sysctl + BBR/CAKE + FD + RPS/XPS + NIC + MSS + journald)"
+        echo -e "    ${ORANGE}${BOLD}[2]${NC} Исправить только найденное диагностикой (--from-findings)"
+        echo -e "    ${ORANGE}${BOLD}[3]${NC} Включить Smart Traffic Shaper (CAKE dual-srchost — честный канал)"
+        echo -e "    ${ORANGE}${BOLD}[4]${NC} Включить сжатый Zram-swap (50% RAM)"
+        echo -e "    ${ORANGE}${BOLD}[5]${NC} Установить ядро XanMod с BBRv3"
+        echo -e "    ${ORANGE}${BOLD}[6]${NC} Откатить сетевые оптимизации (rollback)"
+        echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад в главное меню${NC}"
+        echo
+        local oc="" rc=0
+        prompt_choice "Выбор [1-6, 0=Назад]: " 6 oc || rc=$?
+        [ "$rc" -eq "$RC_CANCEL" ] || [ "$oc" = "0" ] && return 0
+        case "$oc" in
+            1) _menu_exec run_optimize "--all" ;;
+            2) _menu_exec run_optimize "--from-findings" ;;
+            3) _menu_exec opt_shaper ;;
+            4) _menu_exec run_optimize "--zram" ;;
+            5) _menu_exec run_bbr3_xanmod ;;
+            6) _menu_exec run_rollback ;;
+        esac
+    done
+}
+
+submenu_deploy() {
+    while true; do
+        print_header "РАЗВЕРТЫВАНИЕ И НАСТРОЙКА НОДЫ / МОСТА"
+        echo -e "    ${ORANGE}${BOLD}[1]${NC} Авто-деплой по Remnawave API ${DIM}(Exit + WARP или РФ-мост с автоподбором)${NC}"
+        echo -e "    ${ORANGE}${BOLD}[2]${NC} Выборочная установка / починка модулей"
+        echo -e "    ${ORANGE}${BOLD}[3]${NC} Сменить HTML-шаблон маскировки SNI (/opt/html)"
+        echo -e "    ${ORANGE}${BOLD}[4]${NC} Смена порта и re-sync UUID инбаундов в Remnawave (node-port)"
+        echo -e "    ${ORANGE}${BOLD}[5]${NC} Настроить / перерегистрировать Cloudflare WARP SOCKS5"
+        echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад в главное меню${NC}"
+        echo
+        local dc="" rc=0
+        prompt_choice "Выбор [1-5, 0=Назад]: " 5 dc || rc=$?
+        [ "$rc" -eq "$RC_CANCEL" ] || [ "$dc" = "0" ] && return 0
+        case "$dc" in
+            1) _menu_exec run_full_install ;;
+            2) _menu_exec run_selective_install ;;
+            3) _menu_exec change_template ;;
+            4) _menu_exec run_node_port_resync ;;
+            5) _menu_exec configure_warp_routing ;;
+        esac
+    done
+}
+
+submenu_security() {
+    while true; do
+        print_header "БЕЗОПАСНОСТЬ, NFTABLES ЩИТ И ANTI-SCAN"
+        echo -e "    ${ORANGE}${BOLD}[1]${NC} Аудит безопасности (node-mgr doctor)"
+        echo -e "    ${ORANGE}${BOLD}[2]${NC} Включить / обновить nftables Щит (antiscanner + skipa + DOCKER_GUARD)"
+        echo -e "    ${ORANGE}${BOLD}[3]${NC} Статус nftables Щита (blocklist, баны, настройки)"
+        echo -e "    ${ORANGE}${BOLD}[4]${NC} Обновить блок-листы сканеров вручную (blocklist-update)"
+        echo -e "    ${ORANGE}${BOLD}[5]${NC} Отключить nftables Щит (UFW не трогается)"
+        echo -e "    ${ORANGE}${BOLD}[6]${NC} Установить / обновить Fail2ban (CGNAT-safe + DISTINCT portscan)"
+        echo -e "    ${ORANGE}${BOLD}[7]${NC} Telegram-уведомления о банах Fail2ban"
+        echo -e "    ${ORANGE}${BOLD}[8]${NC} Безопасно сменить SSH-порт (UFW + ssh.socket + Fail2ban)"
+        echo -e "    ${ORANGE}${BOLD}[9]${NC} Генератор защитных конфигов offline (protect)"
+        echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад в главное меню${NC}"
+        echo
+        local sec="" rc=0
+        prompt_choice "Выбор [1-9, 0=Назад]: " 9 sec || rc=$?
+        [ "$rc" -eq "$RC_CANCEL" ] || [ "$sec" = "0" ] && return 0
+        case "$sec" in
+            1) _menu_exec run_doctor ;;
+            2) _menu_exec shield_cmd "apply" ;;
+            3) _menu_exec shield_cmd "status" ;;
+            4) _menu_exec update_scanner_blocklists ;;
+            5) _menu_exec shield_cmd "disable" ;;
+            6) _menu_exec install_fail2ban ;;
+            7) _menu_exec configure_telegram_alerts ;;
+            8) _menu_exec change_ssh_port ;;
+            9) _menu_exec run_protect ;;
+        esac
+    done
+}
+
+submenu_status_logs() {
+    while true; do
+        print_header "СТАТУС СЛУЖБ И ПРОСМОТР ЛОГОВ"
+        echo -e "    ${ORANGE}${BOLD}[1]${NC} Общий статус узла и сервисов (status)"
+        echo -e "    ${ORANGE}${BOLD}[2]${NC} Логи RemnaNode"
+        echo -e "    ${ORANGE}${BOLD}[3]${NC} Логи Caddy L4 Selfsteal"
+        echo -e "    ${ORANGE}${BOLD}[4]${NC} Логи Cloudflare WARP"
+        echo -e "    ${ORANGE}${BOLD}[5]${NC} Логи Fail2ban"
+        echo -e "    ${ORANGE}${BOLD}[6]${NC} Логи CGNAT Portscan Watcher"
+        echo -e "    ${ORANGE}${BOLD}[7]${NC} Срабатывания Shield / UFW / Drop в ядре"
+        echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад в главное меню${NC}"
+        echo
+        local lc="" rc=0
+        prompt_choice "Выбор [1-7, 0=Назад]: " 7 lc || rc=$?
+        [ "$rc" -eq "$RC_CANCEL" ] || [ "$lc" = "0" ] && return 0
+        case "$lc" in
+            1) _menu_exec show_status ;;
+            2) _menu_exec show_logs "node" ;;
+            3) _menu_exec show_logs "caddy" ;;
+            4) _menu_exec show_logs "warp" ;;
+            5) _menu_exec show_logs "f2b" ;;
+            6) _menu_exec show_logs "portscan" ;;
+            7) _menu_exec show_logs "shield" ;;
+        esac
+    done
+}
+
+submenu_update() {
+    while true; do
+        print_header "ОБНОВЛЕНИЕ КОМПОНЕНТОВ И СКРИПТА"
+        echo -e "    ${ORANGE}${BOLD}[1]${NC} Безопасно обновить RemnaNode (только при новом digest)"
+        echo -e "    ${ORANGE}${BOLD}[2]${NC} Обновить все контейнеры (Node, Caddy, WARP, Monitoring) + NetBird"
+        echo -e "    ${ORANGE}${BOLD}[3]${NC} Обновить сам скрипт node-mgr с GitHub (self-update)"
+        echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад в главное меню${NC}"
+        echo
+        local uc="" rc=0
+        prompt_choice "Выбор [1-3, 0=Назад]: " 3 uc || rc=$?
+        [ "$rc" -eq "$RC_CANCEL" ] || [ "$uc" = "0" ] && return 0
+        case "$uc" in
+            1) _menu_exec run_rw_update ;;
+            2) _menu_exec update_components ;;
+            3) _menu_exec self_update ;;
+        esac
+    done
+}
+
+submenu_system() {
+    while true; do
+        print_header "NETBIRD, МОНИТОРИНГ, ЭКСПОРТ И УДАЛЕНИЕ"
+        echo -e "    ${ORANGE}${BOLD}[1]${NC} Установить / переподключить NetBird Mesh VPN"
+        echo -e "    ${ORANGE}${BOLD}[2]${NC} Установить стек мониторинга (cAdvisor + Node Exporter + vmagent)"
+        echo -e "    ${ORANGE}${BOLD}[3]${NC} Экспортировать конфигурацию в /etc/remnanode-install.conf"
+        echo -e "    ${ORANGE}${BOLD}[4]${NC} Показать план развертывания без изменений (dry-run)"
+        echo -e "    ${ORANGE}${BOLD}[5]${NC} Полностью удалить компоненты узла (uninstall)"
+        echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад в главное меню${NC}"
+        echo
+        local sc="" rc=0
+        prompt_choice "Выбор [1-5, 0=Назад]: " 5 sc || rc=$?
+        [ "$rc" -eq "$RC_CANCEL" ] || [ "$sc" = "0" ] && return 0
+        case "$sc" in
+            1) _menu_exec install_netbird ;;
+            2) _menu_exec install_monitoring ;;
+            3) _menu_exec export_config ;;
+            4) _menu_exec dry_run ;;
+            5) _menu_exec uninstall_all ;;
+        esac
+    done
+}
+
 show_main_menu() {
     while true; do
         print_banner
         print_live_statusbar
-        echo -e "  ${SLATE}${BOLD}ДИАГНОСТИКА И ТЮНИНГ ЯДРА${NC}"
-        echo -e "    ${ORANGE}${BOLD}[1]${NC} ${WHITE}Диагностика ноды${NC}     ${DIM}33 чека, Score 0..100, PSI, MSS, порт-аудит, JSON/отчёт${NC}"
-        echo -e "    ${ORANGE}${BOLD}[2]${NC} ${WHITE}Оптимизация стека${NC}    ${DIM}sysctl / BBR+CAKE / FD / RPS+XPS / NIC / Shaper / Zram${NC}"
-        echo -e "    ${ORANGE}${BOLD}[3]${NC} ${WHITE}Тест L4/TLS Steal${NC}    ${DIM}E2E-проверка Caddy L4 :443 -> Vision + XHTTP TLS + /certs:ro${NC}"
-        echo -e "    ${ORANGE}${BOLD}[4]${NC} ${WHITE}Ядро BBRv3 (XanMod)${NC}  ${DIM}установка ядра XanMod под микроархитектуру CPU${NC}"
+        echo -e "  ${SLATE}${BOLD}ДИАГНОСТИКА И СЕТЕВЫЕ ПРОВЕРКИ${NC}"
+        echo -e "    ${ORANGE}${BOLD}[1]${NC} ${WHITE}Диагностика ноды${NC}       ${DIM}33 чека, Score 0..100, PSI, MSS, порт-аудит, JSON${NC}"
+        echo -e "    ${ORANGE}${BOLD}[2]${NC} ${WHITE}Сетевые тесты${NC}          ${DIM}Precheck (подходит ли VPS), L4 Verify, CensorCheck, Geo, IPQuality${NC}"
+        echo -e "    ${ORANGE}${BOLD}[3]${NC} ${WHITE}Тюнинг ядра и стека${NC}    ${DIM}sysctl / BBR+CAKE / Shaper / Zram / BBRv3 / rollback${NC}"
         echo
         echo -e "  ${SLATE}${BOLD}РАЗВЕРТЫВАНИЕ И КОНФИГУРАЦИЯ${NC}"
-        echo -e "    ${ORANGE}${BOLD}[5]${NC} ${WHITE}Авто-деплой по API${NC}   ${DIM}Caddy L4 + Reality Vision + XHTTP TLS + WARP (Gemini/AI)${NC}"
-        echo -e "    ${ORANGE}${BOLD}[6]${NC} ${WHITE}Выборочный запуск${NC}    ${DIM}модули: Caddy L4, WARP, API, NetBird, Monitoring, Protect${NC}"
-        echo -e "    ${ORANGE}${BOLD}[7]${NC} ${WHITE}Сменить шаблон SNI${NC}   ${DIM}быстрая смена HTML-лендинга в /opt/html (10 тем)${NC}"
+        echo -e "    ${ORANGE}${BOLD}[4]${NC} ${WHITE}Развертывание ноды/моста${NC} ${DIM}Auto-Deploy API (с подбором Exit), Selective, Шаблон, Port/UUID, WARP${NC}"
         echo
         echo -e "  ${SLATE}${BOLD}БЕЗОПАСНОСТЬ И ОБСЛУЖИВАНИЕ${NC}"
-        echo -e "    ${ORANGE}${BOLD}[8]${NC} ${WHITE}Статус и Логи${NC}        ${DIM}дашборд служб, NetBird, Мониторинг, просмотр логов${NC}"
-        echo -e "    ${ORANGE}${BOLD}[9]${NC} ${WHITE}Защита и SSH-порт${NC}    ${DIM}генератор nftables anti-DDoS + безопасная смена SSH-порта${NC}"
-        echo -e "   ${ORANGE}${BOLD}[10]${NC} ${WHITE}Обновить компоненты${NC}  ${DIM}docker pull (Node/Caddy/Monitoring) + self-update${NC}"
-        echo -e "   ${ORANGE}${BOLD}[11]${NC} ${WHITE}Откат / Удаление${NC}     ${DIM}снять оптимизации (rollback), экспорт или удалить узел${NC}"
+        echo -e "    ${ORANGE}${BOLD}[5]${NC} ${WHITE}Безопасность и Щит${NC}     ${DIM}Doctor, nftables Щит, Fail2ban CGNAT, Telegram, SSH-порт${NC}"
+        echo -e "    ${ORANGE}${BOLD}[6]${NC} ${WHITE}Статус и Логи${NC}          ${DIM}дашборд служб, логи Node/Caddy/WARP/Fail2ban/Portscan/Shield${NC}"
+        echo -e "    ${ORANGE}${BOLD}[7]${NC} ${WHITE}Обновления${NC}             ${DIM}RemnaNode (digest-check), все контейнеры, self-update${NC}"
+        echo -e "    ${ORANGE}${BOLD}[8]${NC} ${WHITE}Система и Удаление${NC}     ${DIM}NetBird, Мониторинг, Экспорт конфига, Dry-Run, Uninstall${NC}"
         echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Выход${NC}"
         echo
-        printf "  ${BOLD}Выбор${NC} ${DIM}[0-11]${NC}: "
+        printf "  ${BOLD}Выбор${NC} ${DIM}[0-8]${NC}: "
         local c=""
-        read -r c
+        read -r c || exit 0
         echo
 
         case "$c" in
-            1) run_diagnose ;;
-            2)
-                echo -e "  ${BOLD}Режим оптимизации:${NC}"
-                echo -e "    ${ORANGE}[a]${NC} Применить всё (sysctl + BBR/CAKE + FD + RPS/XPS + NIC + MSS + journald)"
-                echo -e "    ${ORANGE}[f]${NC} Исправить только найденное диагностикой (--from-findings)"
-                echo -e "    ${ORANGE}[s]${NC} Включить Smart Traffic Shaper (CAKE dual-srchost — честный канал)"
-                echo -e "    ${ORANGE}[z]${NC} Включить сжатый Zram-swap (50% RAM)"
-                printf "  ${ORANGE}>${NC} Выбор [Enter=a]: "
-                local oc=""
-                read -r oc
-                case "${oc,,}" in
-                    f) run_optimize "--from-findings" ;;
-                    s) opt_shaper ;;
-                    z) run_optimize "--zram" ;;
-                    *) run_optimize "--all" ;;
-                esac
-                ;;
-            3|v) run_verify_stack ;;
-            4) run_bbr3_xanmod ;;
-            5) run_full_install ;;
-            6) run_selective_install ;;
-            7) change_template ;;
-            8)
-                show_status
-                echo -e "    ${ORANGE}[Enter]${NC} Вернуться в меню   ${ORANGE}[1]${NC} Логи RemnaNode   ${ORANGE}[2]${NC} Логи Caddy   ${ORANGE}[3]${NC} Логи Fail2ban"
-                printf "  ${ORANGE}>${NC} Выбор: "
-                local lc=""
-                read -r lc
-                case "$lc" in
-                    1) show_logs "node" ;;
-                    2) show_logs "caddy" ;;
-                    3) show_logs "f2b" ;;
-                esac
-                ;;
-            9)
-                echo -e "    ${ORANGE}[1]${NC} Сгенерировать nftables anti-DDoS + SSH Hardening (protect)"
-                echo -e "    ${ORANGE}[2]${NC} Безопасно сменить SSH-порт (UFW + ssh.socket + Fail2ban)"
-                printf "  ${ORANGE}>${NC} Выбор [Enter=1]: "
-                local pc=""
-                read -r pc
-                if [ "$pc" = "2" ]; then change_ssh_port; else run_protect; fi
-                ;;
-            10)
-                echo -e "    ${ORANGE}[1]${NC} Обновить контейнеры (RemnaNode, Caddy Selfsteal, Мониторинг)"
-                echo -e "    ${ORANGE}[2]${NC} Обновить сам скрипт node-mgr с GitHub (self-update)"
-                printf "  ${ORANGE}>${NC} Выбор [Enter=1]: "
-                local uc=""
-                read -r uc
-                if [ "$uc" = "2" ]; then self_update; else update_components; fi
-                ;;
-            11)
-                echo -e "    ${ORANGE}[1]${NC} Откатить только сетевые оптимизации (rollback)"
-                echo -e "    ${ORANGE}[2]${NC} Экспортировать конфигурацию в /etc/remnanode-install.conf"
-                echo -e "    ${ORANGE}[3]${NC} Полностью удалить RemnawaveNode, Caddy, Мониторинг и конфиги (uninstall)"
-                printf "  ${ORANGE}>${NC} Выбор [1-3]: "
-                local rc=""
-                read -r rc
-                if [ "$rc" = "1" ]; then run_rollback; fi
-                if [ "$rc" = "2" ]; then export_config; fi
-                if [ "$rc" = "3" ]; then uninstall_all; fi
-                ;;
-            0|q|"")
+            1) _menu_exec run_diagnose ;;
+            2) submenu_network_tests ;;
+            3) submenu_optimize ;;
+            4) submenu_deploy ;;
+            5) submenu_security ;;
+            6) submenu_status_logs ;;
+            7) submenu_update ;;
+            8) submenu_system ;;
+            0|q|Q|quit|exit)
                 log_info "Выход."
                 exit 0
                 ;;
+            "")
+                continue
+                ;;
             *)
-                log_warning "Нет такого пункта меню"
+                log_warning "Нет такого пункта меню (введите 0-8)"
+                sleep 1
                 ;;
         esac
-        echo
-        printf "  ${DIM}Нажмите Enter для возврата в меню...${NC}"
-        read -r _
     done
 }
 
@@ -6029,9 +7693,18 @@ cmd="${1:-}"
 if [ $# -gt 0 ]; then shift; fi
 
 case "$cmd" in
+    precheck|fit|--precheck)           run_precheck ;;
     auto-deploy|--auto-deploy)         run_api_auto_deploy ;;
     diagnose|diag|--diagnose)          run_diagnose "${1:-full}" ;;
+    doctor|--doctor)                   run_doctor ;;
     verify|check|probe|--verify)       run_verify_stack ;;
+    censor|censorcheck|--censor)       run_censorcheck "$@" ;;
+    geo|geocheck|--geo)                run_geocheck "${1:-}" ;;
+    ipquality|ipq|--ipquality)         run_ipquality "${1:-}" ;;
+    shield|--shield)                   shield_cmd "${1:-status}" ;;
+    blocklist-update|--blocklist-update) update_scanner_blocklists "${1:-}" ;;
+    node-port|--node-port)             run_node_port_resync "${1:-}" ;;
+    rw-update|--rw-update)             run_rw_update ;;
     optimize|opt|tune|--optimize)      run_optimize "${1:---all}" "${2:-}" ;;
     shape|shaper|--shaper)             _init_env; opt_shaper "${1:-}" ;;
     warp|--warp)                       configure_warp_routing ;;
