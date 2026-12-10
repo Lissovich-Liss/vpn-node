@@ -64,7 +64,7 @@ Internet (:443/tcp)
 | Раздел | Что внутри |
 | --- | --- |
 | **Проверка VPS (`precheck`)** | Аппаратный и сетевой аудит (KVM/LXC/OpenVZ, RAM, PSI CPU, `sch_cake`/BBR, Fraud Score, связность до EU из РФ и YouTube/Gemini/ChatGPT на Exit) с вердиктом: `✅ ПОДОЙДЁТ` / `⚠️ С ОГОВОРКАМИ` / `❌ НЕ ПОДОЙДЁТ` |
-| **Сетевые тесты** | `censor` (ТСПУ/DPI, DNS-подмена и обрыв на 16 КБ), `geo` (YouTube GL/GGC POP, AI, CF colo), `ipquality` (5 баз), `verify` (сквозной тест L4 `:443` → Vision + XHTTP + Selfsteal) |
+| **Сетевые тесты** | `censor` (ТСПУ/DPI, DNS-подмена и обрыв на 16 КБ), `geo` (YouTube GL/GGC POP, AI, CF colo), `ipquality` (5 баз), `verify` (сквозной тест L4 `:443` → Vision + XHTTP + Selfsteal), `bench` (внешние тесты: `ipregion`, `geocheck.ing`, `vernette/censorcheck`, `itdoginfo/russian-iperf3-servers`, `YABS`, `IP.Check.Place`, `bench.sh`, `Check.Place`, `sysbench`, плюс подсказка `@multitestus_bot`) |
 | **Безопасность (`Shield`)** | Отдельная таблица `inet liss_shield` в `nftables` (без конфликтов с UFW/Docker), ежедневные списки `antiscanner` + `skipa` с проверкой префиксов, `STEALTH_ICMP`, `DOCKER_GUARD` и автооткат правил через 60 сек |
 | **CGNAT-safe Fail2ban** | Бан по `nft-liss-ban` (`bantime.maxtime=30d`), `BAN_SCOPE=except-xray`, Python-детектор портскана (`6` уникальных `DPT=` портов с фильтрацией ACK/RST), уведомления о банах в Telegram |
 | **Диагностика и аудит** | `diagnose` (33 проверки, Score 0..100, `--json`), `doctor` (аудит портов Docker, API, SSH, Shield, TLS-in-TLS) |
@@ -81,6 +81,7 @@ Internet (:443/tcp)
 | --- | --- |
 | `node-mgr` | Открыть интерактивное меню |
 | `node-mgr precheck` | Первичная проверка VPS и итоговый вердикт (можно запускать без установки) |
+| `node-mgr bench [test]` | Внешние тесты и бенчмарки VPS (`ipregion`, `geocheck-ing`, `censor-geo`, `censor-dpi`, `iperf-ru`, `yabs`, `ipcheck`, `benchsh`, `checkplace`, `sysbench`; `--list` для списка) |
 | `node-mgr auto-deploy` | Полное авто-развёртывание Exit-ноды через API панели |
 | `node-mgr install [step]` | Установка стека (или одного шага: `caddy`, `remnanode`, `warp`, `bbr3`, `ufw`, `ssh`, `bridge` и т.д.) |
 | `node-mgr verify` | Сквозной E2E-тест цепочки Caddy L4 `:443` → Reality + XHTTP |

@@ -6119,8 +6119,109 @@ PYEOF
             box_row "  ${DIM}Следующий шаг: node-mgr auto-deploy (или node-mgr install -> [1])${NC}"
         fi
     fi
+    box_row "  ${DIM}Глубокие бенчмарки и тесты: node-mgr bench (YABS, IP.Check.Place, iPerf3 РФ, Sysbench)${NC}"
     box_bottom
     echo
+}
+
+# ═══════════════════════════════════════════════════════════════════
+#  ВНЕШНИЕ ТЕСТЫ И БЕНЧМАРКИ VPS (ipregion / YABS / Check.Place / etc.)
+# ═══════════════════════════════════════════════════════════════════
+_require_cmd() {
+    local bin="$1"
+    if ! command -v "$bin" >/dev/null 2>&1; then
+        log_error "Не найдена утилита '$bin'. Установите: apt-get install -y $bin"
+        return 1
+    fi
+}
+
+run_vps_bench() {
+    local test_id="${1:-}"
+    if [ -z "$test_id" ]; then
+        submenu_vps_tests
+        return $?
+    fi
+
+    case "$test_id" in
+        --list|list|-l)
+            echo "Доступные внешние тесты (node-mgr bench <имя>):"
+            echo "  ipregion      — IP Region (bash <(wget -qO- https://ipregion.vrnt.xyz))"
+            echo "  geocheck-ing  — GeoCheck (curl -fsSL https://geocheck.ing | sh)"
+            echo "  censor-geo    — Censorcheck Geoblock (vernette/censorcheck --mode geoblock)"
+            echo "  censor-dpi    — Censorcheck DPI для РФ (vernette/censorcheck --mode dpi)"
+            echo "  iperf-ru      — iPerf3 до российских серверов (itdoginfo)"
+            echo "  yabs          — YABS (-4: диск, geekbench, iperf3 IPv4)"
+            echo "  ipcheck       — IP.Check.Place (-l en: блокировки зарубежных сервисов)"
+            echo "  benchsh       — Bench.sh (характеристики и скорость к зарубежным провайдерам)"
+            echo "  checkplace    — Check.Place (-EI: IPQuality)"
+            echo "  sysbench      — Sysbench CPU (--threads=1: оценка выделенного CPU)"
+            echo "Telegram мультитест-бот: @multitestus_bot"
+            return 0
+            ;;
+        ipregion)
+            _require_cmd wget || return 1
+            print_header "VPS TEST — IP REGION (ipregion.vrnt.xyz)"
+            bash <(wget -qO- https://ipregion.vrnt.xyz)
+            ;;
+        geocheck-ing)
+            _require_cmd curl || return 1
+            print_header "VPS TEST — GEOCHECK (geocheck.ing)"
+            curl -fsSL https://geocheck.ing | sh
+            ;;
+        censor-geo)
+            _require_cmd wget || return 1
+            print_header "VPS TEST — CENSORCHECK GEOBLOCK"
+            bash <(wget -qO- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh) --mode geoblock
+            ;;
+        censor-dpi)
+            _require_cmd wget || return 1
+            print_header "VPS TEST — CENSORCHECK DPI (РФ)"
+            bash <(wget -qO- https://github.com/vernette/censorcheck/raw/master/censorcheck.sh) --mode dpi
+            ;;
+        iperf-ru)
+            _require_cmd wget || return 1
+            print_header "VPS TEST — RUSSIAN IPERF3 SERVERS"
+            bash <(wget -qO- https://github.com/itdoginfo/russian-iperf3-servers/raw/main/speedtest.sh)
+            ;;
+        yabs)
+            _require_cmd curl || return 1
+            print_header "VPS TEST — YABS (-4)"
+            curl -sL yabs.sh | bash -s -- -4
+            ;;
+        ipcheck)
+            _require_cmd curl || return 1
+            print_header "VPS TEST — IP.CHECK.PLACE (-l en)"
+            bash <(curl -Ls IP.Check.Place) -l en
+            ;;
+        benchsh)
+            _require_cmd wget || return 1
+            print_header "VPS TEST — BENCH.SH"
+            wget -qO- bench.sh | bash
+            ;;
+        checkplace)
+            _require_cmd curl || return 1
+            print_header "VPS TEST — CHECK.PLACE IPQUALITY (-EI)"
+            bash <(curl -Ls https://Check.Place) -EI
+            ;;
+        sysbench)
+            print_header "VPS TEST — SYSBENCH CPU (1 THREAD)"
+            if ! command -v sysbench >/dev/null 2>&1; then
+                if [ ! -t 0 ] || [ "${NON_INTERACTIVE:-false}" = true ]; then
+                    log_error "Пакет sysbench не установлен (apt-get install -y sysbench)."
+                    return 1
+                fi
+                local yn="" rc=0
+                prompt_yn "Пакет sysbench не установлен. Установить через apt-get?" "y" yn || rc=$?
+                [ "$rc" -eq "$RC_CANCEL" ] || [ "$yn" != "y" ] && return 0
+                apt-get update -qq && apt-get install -y -qq sysbench
+            fi
+            sysbench cpu run --threads=1
+            ;;
+        *)
+            log_error "Неизвестный тест: $test_id (список: node-mgr bench --list)"
+            return 2
+            ;;
+    esac
 }
 
 # ═══════════════════════════════════════════════════════════════════
@@ -7363,6 +7464,7 @@ show_help() {
 
   Основные команды тулкита (v${SCRIPT_VERSION}):
     precheck | fit               Первичная проверка VPS (железо, IP-репутация, связность -> вердикт)
+    bench [test]                 Внешние тесты VPS (YABS, IP.Check.Place, iPerf3 РФ, Censorcheck, Sysbench)
     auto-deploy                  Полное авто-развертывание (Caddy L4: Vision + XHTTP Reality + WARP + API)
     diagnose [-q|--no-net|--json] Диагностика ноды (33 чека, Score 0..100, отчёт, JSON-экспорт)
     doctor                       Аудит безопасности и открытых портов (API/Docker/SSH/Shield/TLS-in-TLS)
@@ -7444,10 +7546,11 @@ submenu_network_tests() {
         echo -e "    ${ORANGE}${BOLD}[3]${NC} CensorCheck (ТСПУ / 16 КБ) ${DIM}проверка DPI, DNS-подмены и обрыва зарубежных хостингов${NC}"
         echo -e "    ${ORANGE}${BOLD}[4]${NC} GeoCheck (страна сервисов) ${DIM}YouTube GL/GGC, Gemini, ChatGPT, Cloudflare, гео-базы${NC}"
         echo -e "    ${ORANGE}${BOLD}[5]${NC} IPQuality (репутация IP)   ${DIM}Scamalytics, proxycheck, ipinfo, IP2Location, AbuseIPDB${NC}"
+        echo -e "    ${ORANGE}${BOLD}[6]${NC} Внешние тесты и бенчмарки VPS ${DIM}YABS, IP.Check.Place, iPerf3 РФ, Censorcheck, Sysbench${NC}"
         echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад в главное меню${NC}"
         echo
         local sc="" rc=0
-        prompt_choice "Выбор [1-5, 0=Назад]: " 5 sc || rc=$?
+        prompt_choice "Выбор [1-6, 0=Назад]: " 6 sc || rc=$?
         [ "$rc" -eq "$RC_CANCEL" ] || [ "$sc" = "0" ] && return 0
         case "$sc" in
             1) _menu_exec run_precheck ;;
@@ -7460,6 +7563,41 @@ submenu_network_tests() {
                 [ "$qrc" -eq "$RC_CANCEL" ] && continue
                 _menu_exec run_ipquality "$qip"
                 ;;
+            6) submenu_vps_tests ;;
+        esac
+    done
+}
+
+submenu_vps_tests() {
+    while true; do
+        print_header "ВНЕШНИЕ ТЕСТЫ И БЕНЧМАРКИ VPS (node-mgr bench)"
+        echo -e "    ${ORANGE}${BOLD}[1]${NC} IP Region              ${DIM}ipregion.vrnt.xyz${NC}"
+        echo -e "    ${ORANGE}${BOLD}[2]${NC} GeoCheck               ${DIM}geocheck.ing${NC}"
+        echo -e "    ${ORANGE}${BOLD}[3]${NC} CensorCheck (Geoblock) ${DIM}зарубежные ноды — vernette/censorcheck --mode geoblock${NC}"
+        echo -e "    ${ORANGE}${BOLD}[4]${NC} CensorCheck (DPI)      ${DIM}серверы РФ — vernette/censorcheck --mode dpi${NC}"
+        echo -e "    ${ORANGE}${BOLD}[5]${NC} iPerf3 (РФ серверы)    ${DIM}itdoginfo/russian-iperf3-servers${NC}"
+        echo -e "    ${ORANGE}${BOLD}[6]${NC} YABS (-4)              ${DIM}CPU / Disk / iPerf3 IPv4${NC}"
+        echo -e "    ${ORANGE}${BOLD}[7]${NC} IP.Check.Place (-l en) ${DIM}блокировки зарубежных сервисов${NC}"
+        echo -e "    ${ORANGE}${BOLD}[8]${NC} Bench.sh               ${DIM}железо и скорость к зарубежным провайдерам${NC}"
+        echo -e "    ${ORANGE}${BOLD}[9]${NC} IPQuality (Check.Place) ${DIM}Check.Place -EI${NC}"
+        echo -e "    ${ORANGE}${BOLD}[10]${NC} Sysbench CPU          ${DIM}sysbench cpu run --threads=1 (оценка выделенного CPU)${NC}"
+        echo -e "    ${ORANGE}${BOLD}[0]${NC} ${GRAPHITE}Назад${NC}"
+        echo -e "    ${DIM}Telegram мультитест-бот: @multitestus_bot${NC}"
+        echo
+        local bc="" rc=0
+        prompt_choice "Выбор [1-10, 0=Назад]: " 10 bc || rc=$?
+        [ "$rc" -eq "$RC_CANCEL" ] || [ "$bc" = "0" ] && return 0
+        case "$bc" in
+            1)  _menu_exec run_vps_bench ipregion ;;
+            2)  _menu_exec run_vps_bench geocheck-ing ;;
+            3)  _menu_exec run_vps_bench censor-geo ;;
+            4)  _menu_exec run_vps_bench censor-dpi ;;
+            5)  _menu_exec run_vps_bench iperf-ru ;;
+            6)  _menu_exec run_vps_bench yabs ;;
+            7)  _menu_exec run_vps_bench ipcheck ;;
+            8)  _menu_exec run_vps_bench benchsh ;;
+            9)  _menu_exec run_vps_bench checkplace ;;
+            10) _menu_exec run_vps_bench sysbench ;;
         esac
     done
 }
@@ -7689,62 +7827,65 @@ main() {
     fi
 }
 
-cmd="${1:-}"
-if [ $# -gt 0 ]; then shift; fi
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    cmd="${1:-}"
+    if [ $# -gt 0 ]; then shift; fi
 
-case "$cmd" in
-    precheck|fit|--precheck)           run_precheck ;;
-    auto-deploy|--auto-deploy)         run_api_auto_deploy ;;
-    diagnose|diag|--diagnose)          run_diagnose "${1:-full}" ;;
-    doctor|--doctor)                   run_doctor ;;
-    verify|check|probe|--verify)       run_verify_stack ;;
-    censor|censorcheck|--censor)       run_censorcheck "$@" ;;
-    geo|geocheck|--geo)                run_geocheck "${1:-}" ;;
-    ipquality|ipq|--ipquality)         run_ipquality "${1:-}" ;;
-    shield|--shield)                   shield_cmd "${1:-status}" ;;
-    blocklist-update|--blocklist-update) update_scanner_blocklists "${1:-}" ;;
-    node-port|--node-port)             run_node_port_resync "${1:-}" ;;
-    rw-update|--rw-update)             run_rw_update ;;
-    optimize|opt|tune|--optimize)      run_optimize "${1:---all}" "${2:-}" ;;
-    shape|shaper|--shaper)             _init_env; opt_shaper "${1:-}" ;;
-    warp|--warp)                       configure_warp_routing ;;
-    ssh-port|ssh|--ssh-port)           change_ssh_port "${1:-}" ;;
-    protect|hardening|--protect)       run_protect ;;
-    bbr3|kernel|--bbr3)                run_bbr3_xanmod ;;
-    rollback|revert|--rollback)        run_rollback ;;
-    status|st|--status)                show_status ;;
-    logs|--logs)                       show_logs "${1:-node}" ;;
-    install|--install)                 run_full_install ;;
-    selective|--selective)             run_selective_install ;;
-    netbird|--netbird)                 _init_env; install_netbird ;;
-    monitoring|--monitoring)           _init_env; install_monitoring ;;
-    change-template|--change-template) change_template ;;
-    update|--update)                   update_components ;;
-    self-update|--self-update)         self_update ;;
-    export-config|--export-config)     export_config "${1:-/etc/remnanode-install.conf}" ;;
-    dry-run|--dry-run)                 dry_run ;;
-    uninstall|--uninstall)             uninstall_all ;;
-    --config)
-        if [ -n "${1:-}" ] && [ -f "$1" ]; then
-            CONFIG_FILE="$1"
-            NON_INTERACTIVE=true
-            load_config_file "$CONFIG_FILE"
-            if [ "${1:-}" = "--dry-run" ] || [ "${2:-}" = "--dry-run" ]; then
-                dry_run
+    case "$cmd" in
+        precheck|fit|--precheck)           run_precheck ;;
+        bench|vps-tests|--bench)           run_vps_bench "${1:-}" ;;
+        auto-deploy|--auto-deploy)         run_api_auto_deploy ;;
+        diagnose|diag|--diagnose)          run_diagnose "${1:-full}" ;;
+        doctor|--doctor)                   run_doctor ;;
+        verify|check|probe|--verify)       run_verify_stack ;;
+        censor|censorcheck|--censor)       run_censorcheck "$@" ;;
+        geo|geocheck|--geo)                run_geocheck "${1:-}" ;;
+        ipquality|ipq|--ipquality)         run_ipquality "${1:-}" ;;
+        shield|--shield)                   shield_cmd "${1:-status}" ;;
+        blocklist-update|--blocklist-update) update_scanner_blocklists "${1:-}" ;;
+        node-port|--node-port)             run_node_port_resync "${1:-}" ;;
+        rw-update|--rw-update)             run_rw_update ;;
+        optimize|opt|tune|--optimize)      run_optimize "${1:---all}" "${2:-}" ;;
+        shape|shaper|--shaper)             _init_env; opt_shaper "${1:-}" ;;
+        warp|--warp)                       configure_warp_routing ;;
+        ssh-port|ssh|--ssh-port)           change_ssh_port "${1:-}" ;;
+        protect|hardening|--protect)       run_protect ;;
+        bbr3|kernel|--bbr3)                run_bbr3_xanmod ;;
+        rollback|revert|--rollback)        run_rollback ;;
+        status|st|--status)                show_status ;;
+        logs|--logs)                       show_logs "${1:-node}" ;;
+        install|--install)                 run_full_install ;;
+        selective|--selective)             run_selective_install ;;
+        netbird|--netbird)                 _init_env; install_netbird ;;
+        monitoring|--monitoring)           _init_env; install_monitoring ;;
+        change-template|--change-template) change_template ;;
+        update|--update)                   update_components ;;
+        self-update|--self-update)         self_update ;;
+        export-config|--export-config)     export_config "${1:-/etc/remnanode-install.conf}" ;;
+        dry-run|--dry-run)                 dry_run ;;
+        uninstall|--uninstall)             uninstall_all ;;
+        --config)
+            if [ -n "${1:-}" ] && [ -f "$1" ]; then
+                CONFIG_FILE="$1"
+                NON_INTERACTIVE=true
+                load_config_file "$CONFIG_FILE"
+                if [ "${1:-}" = "--dry-run" ] || [ "${2:-}" = "--dry-run" ]; then
+                    dry_run
+                else
+                    main
+                fi
             else
-                main
+                log_error "Укажите существующий файл конфигурации: node-mgr --config /path/to/file"
+                exit 1
             fi
-        else
-            log_error "Укажите существующий файл конфигурации: node-mgr --config /path/to/file"
-            exit 1
-        fi
-        ;;
-    menu)                              show_main_menu ;;
-    help|-h|--help)                    show_help ;;
-    --version|-V)                      echo "node-mgr v${SCRIPT_VERSION}" ;;
-    "")                                main ;;
-    *)
-        log_error "Неизвестная команда: $cmd (используйте: node-mgr --help)"
-        exit 2
-        ;;
-esac
+            ;;
+        menu)                              show_main_menu ;;
+        help|-h|--help)                    show_help ;;
+        --version|-V)                      echo "node-mgr v${SCRIPT_VERSION}" ;;
+        "")                                main ;;
+        *)
+            log_error "Неизвестная команда: $cmd (используйте: node-mgr --help)"
+            exit 2
+            ;;
+    esac
+fi
